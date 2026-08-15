@@ -1,0 +1,357 @@
+#!/usr/bin/env bash
+
+set -Eeuo pipefail
+
+# -----------------------------------------------------------------------------
+# buluta-yedekle
+#
+# Parametresiz kullanım:
+#   buluta-yedekle
+#   ManuelBackups klasöründeki en yeni Obsidian_*.zip dosyasını yükler.
+#
+# Parametreli kullanım:
+#   buluta-yedekle /dosya/yolu /klasor/yolu
+#   Verilen dosya ve klasörleri ZIP yapmadan External altında yükler.
+# -----------------------------------------------------------------------------
+
+PROGRAM_NAME="${0##*/}"
+VERSION="1.1.0"
+
+SOURCE_DIR="/home/kullanici/Belgeler/ManuelBackups"
+RCLONE_REMOTE="gdrive"
+CLOUD_ROOT="Backups"
+OBSIDIAN_REMOTE="${RCLONE_REMOTE}:${CLOUD_ROOT}/Obsidian"
+EXTERNAL_REMOTE="${RCLONE_REMOTE}:${CLOUD_ROOT}/External"
+STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/buluta-yedekle"
+OBSIDIAN_STATE="${STATE_DIR}/obsidian.sha256"
+LOCK_FILE="${STATE_DIR}/buluta-yedekle.lock"
+
+# Rclone seçenekleri her aktarım komutuna açıkça yazılmıştır. Tüm aktarımın
+# yüksek seviyeli tekrar sayısı 3, geçici HTTP/parça işlemlerinin düşük seviyeli
+# tekrar sayısı 10'dur. Google Drive parça boyutu 128M yapılarak başarısız
+# parçalardan kaynaklı oturum sıfırlama/tekrar yükleme ihtimali azaltılır.
+
+# Renkler
+RESET='\033[0m'
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[0;33m'
+BLUE='\033[0;34m'
+MAGENTA='\033[0;35m'
+CYAN='\033[0;36m'
+
+info()    { printf '%b[Bilgi]%b %s\n' "$CYAN" "$RESET" "$*"; }
+success() { printf '%b[Başarılı]%b %s\n' "$GREEN" "$RESET" "$*"; }
+warning() { printf '%b[Uyarı]%b %s\n' "$YELLOW" "$RESET" "$*"; }
+error()   { printf '%b[Hata]%b %s\n' "$RED" "$RESET" "$*" >&2; }
+title()   { printf '\n%b=== %s ===%b\n' "$BLUE" "$*" "$RESET"; }
+
+show_help() {
+    cat <<EOF
+${PROGRAM_NAME} ${VERSION}
+
+Obsidian yedeklerini ve belirtilen harici dosyaları Google Drive'a yükler.
+
+KULLANIM
+  ${PROGRAM_NAME}
+  ${PROGRAM_NAME} [SEÇENEK] DOSYA|KLASÖR...
+
+SEÇENEKLER
+  -z, --zip       Belirtilen her dosya veya klasörü ayrı bir ZIP olarak yükle.
+  -h, --help      Bu yardım metnini göster ve çık.
+  -V, --version   Sürüm bilgisini göster ve çık.
+  --              Seçeneklerin sonunu belirt. Adı '-' ile başlayan yollar için
+                  kullanılabilir.
+
+ÇALIŞMA BİÇİMLERİ
+  Parametresiz
+    ${SOURCE_DIR} içindeki dosya adına göre en yeni Obsidian_*.zip dosyasını
+    ${OBSIDIAN_REMOTE} konumuna yükler. Başarılı yüklemeden sonra eski Obsidian
+    ZIP'lerini buluttan siler ve yalnızca yeni yedeği tutar.
+
+  Dosya veya klasör belirtilirse
+    Öğeleri ZIP yapmadan ${EXTERNAL_REMOTE} altına yükler. Klasör içerikleri,
+    klasörün adını taşıyan ayrı bir bulut klasörüne kopyalanır.
+
+  --zip kullanılırsa
+    Belirtilen her öğe ayrı ayrı ZIP yapılır ve ${EXTERNAL_REMOTE} altına
+    <öğe-adı>.zip biçiminde yüklenir. Yerel kaynak değiştirilmez.
+
+ÖRNEKLER
+  # En yeni Obsidian yedeğini yükle
+  ${PROGRAM_NAME}
+
+  # Bir dosyayı ve klasörü ZIP yapmadan yükle
+  ${PROGRAM_NAME} ~/Belgeler/rapor.pdf ~/Resimler
+
+  # Bir klasörü ZIP yaparak yükle
+  ${PROGRAM_NAME} --zip ~/Belgeler/Proje
+
+  # Boşluk içeren yolları tırnak içinde kullan
+  ${PROGRAM_NAME} --zip "/home/kullanici/Belgeler/Proje Dosyaları"
+
+  # Adı '-' ile başlayan bir yolu seçenek olarak yorumlamayı engelle
+  ${PROGRAM_NAME} -- ./-arsiv
+
+NOTLAR
+  * --zip ile birden fazla öğe verilirse tek birleşik arşiv değil, her öğe için
+    ayrı bir ZIP oluşturulur.
+  * Aynı hedef adına sahip External dosyası yeniden yüklenirse buluttaki dosya
+    güncellenir. Klasör aktarımında yalnızca yeni veya değişmiş dosyalar kopyalanır.
+  * Aynı anda yalnızca bir ${PROGRAM_NAME} işlemi çalışabilir.
+EOF
+}
+
+show_version() {
+    printf '%s %s\n' "$PROGRAM_NAME" "$VERSION"
+}
+
+cleanup_on_error() {
+    local exit_code=$?
+    if (( exit_code != 0 )); then
+        error "İşlem tamamlanamadı. Hata kodu: ${exit_code}"
+    fi
+}
+trap cleanup_on_error EXIT
+
+require_commands() {
+    local zip_mode="${1:-0}"
+    local command_name
+    local required_commands=(rclone sha256sum find sort head awk grep flock)
+    if (( zip_mode == 1 )); then
+        required_commands+=(zip mktemp)
+    fi
+
+    for command_name in "${required_commands[@]}"; do
+        if ! command -v "$command_name" >/dev/null 2>&1; then
+            error "Gerekli komut bulunamadı: ${command_name}"
+            exit 1
+        fi
+    done
+}
+
+acquire_lock() {
+    mkdir -p "$STATE_DIR"
+    exec 9>"$LOCK_FILE"
+
+    if ! flock -n 9; then
+        error "Başka bir buluta-yedekle işlemi zaten çalışıyor."
+        exit 1
+    fi
+}
+
+check_rclone_remote() {
+    if ! rclone lsd "$RCLONE_REMOTE:" >/dev/null 2>&1; then
+        error "Rclone bağlantısı çalışmıyor: ${RCLONE_REMOTE}"
+        info "Bağlantıyı kontrol etmek için: rclone config"
+        exit 1
+    fi
+}
+
+latest_obsidian_zip() {
+    # Dosya adı YYYY-MM-DD_HH-MM-SS biçimindeyse alfabetik sıralama kronolojik
+    # sıralamayla aynıdır. Böylece ZIP'in dosya sistemi zamanına bağlı kalınmaz.
+    find "$SOURCE_DIR" -maxdepth 1 -type f -name 'Obsidian_*.zip' -printf '%f\n' \
+        | sort -r \
+        | head -n 1
+}
+
+remote_file_exists() {
+    local remote_dir="$1"
+    local file_name="$2"
+    rclone lsf --files-only --max-depth 1 "$remote_dir" 2>/dev/null \
+        | grep -Fxq -- "$file_name"
+}
+
+delete_old_obsidian_zips() {
+    local keep_name="$1"
+    local remote_file
+
+    while IFS= read -r remote_file; do
+        [[ -z "$remote_file" ]] && continue
+        [[ "$remote_file" == "$keep_name" ]] && continue
+
+        info "Eski Obsidian yedeği siliniyor: ${remote_file}"
+        rclone deletefile "${OBSIDIAN_REMOTE}/${remote_file}"
+    done < <(
+        rclone lsf --files-only --max-depth 1 "$OBSIDIAN_REMOTE" 2>/dev/null \
+            | grep -E '^Obsidian_.*\.zip$' || true
+    )
+}
+
+backup_obsidian() {
+    local zip_name zip_path current_hash old_hash
+
+    title "Obsidian bulut yedeklemesi"
+
+    if [[ ! -d "$SOURCE_DIR" ]]; then
+        error "Kaynak klasör bulunamadı: ${SOURCE_DIR}"
+        exit 1
+    fi
+
+    zip_name="$(latest_obsidian_zip)"
+    if [[ -z "$zip_name" ]]; then
+        error "Kaynak klasörde Obsidian_*.zip bulunamadı: ${SOURCE_DIR}"
+        exit 1
+    fi
+
+    zip_path="${SOURCE_DIR}/${zip_name}"
+    current_hash="$(sha256sum "$zip_path" | awk '{print $1}')"
+    old_hash=''
+    [[ -f "$OBSIDIAN_STATE" ]] && old_hash="$(<"$OBSIDIAN_STATE")"
+
+    info "Seçilen dosya: ${zip_name}"
+
+    if [[ "$current_hash" == "$old_hash" ]] && remote_file_exists "$OBSIDIAN_REMOTE" "$zip_name"; then
+        success "Bu Obsidian yedeği daha önce buluta yüklenmiş; tekrar yüklenmedi."
+        delete_old_obsidian_zips "$zip_name"
+        return 0
+    fi
+
+    info "ZIP dosyası olduğu gibi buluta yükleniyor..."
+    rclone copyto "$zip_path" "${OBSIDIAN_REMOTE}/${zip_name}" \
+        --progress \
+        --stats-one-line \
+        --stats=1s \
+        --retries=3 \
+        --low-level-retries=10 \
+        --drive-chunk-size 128M \
+        --log-level=INFO
+
+    # State yalnızca başarılı yüklemeden sonra yazılır. Böylece yarım kalan bir
+    # aktarım, dosyanın buluta yüklenmiş gibi kaydedilmesine neden olmaz.
+    mkdir -p "$STATE_DIR"
+    printf '%s\n' "$current_hash" > "$OBSIDIAN_STATE"
+    delete_old_obsidian_zips "$zip_name"
+    success "Obsidian yedeklemesi tamamlandı: ${zip_name}"
+}
+
+backup_external_item() {
+    local item="$1"
+    local item_name destination
+
+    if [[ ! -e "$item" ]]; then
+        error "Dosya veya klasör bulunamadı: ${item}"
+        return 1
+    fi
+
+    item_name="$(basename -- "${item%/}")"
+    destination="${EXTERNAL_REMOTE}/${item_name}"
+
+    if [[ -d "$item" ]]; then
+        info "Klasör ZIP yapılmadan yükleniyor: ${item}"
+        rclone copy "$item" "$destination" \
+            --progress \
+            --stats-one-line \
+            --stats=1s \
+            --retries=1 \
+            --low-level-retries=10 \
+            --log-level=INFO
+    else
+        info "Dosya ZIP yapılmadan yükleniyor: ${item}"
+        rclone copyto "$item" "$destination" \
+            --progress \
+            --stats-one-line \
+            --stats=1s \
+            --retries=1 \
+            --low-level-retries=10 \
+            --log-level=INFO
+    fi
+
+    success "External yedeklemesi tamamlandı: ${item_name}"
+}
+
+backup_external_zipped_item() (
+    local item="$1"
+    local item_name parent_dir temp_dir temp_zip destination
+
+    if [[ ! -e "$item" ]]; then
+        error "Dosya veya klasör bulunamadı: ${item}"
+        return 1
+    fi
+
+    item_name="$(basename -- "${item%/}")"
+    parent_dir="$(dirname -- "${item%/}")"
+    temp_dir="$(mktemp -d)"
+    trap 'rm -rf -- "$temp_dir"' EXIT
+    temp_zip="${temp_dir}/${item_name}.zip"
+    destination="${EXTERNAL_REMOTE}/${item_name}.zip"
+
+    info "ZIP hazırlanıyor: ${item}"
+    (
+        cd "$parent_dir"
+        zip -rq "$temp_zip" "$item_name"
+    )
+
+    info "Hazırlanan ZIP buluta yükleniyor..."
+    rclone copyto "$temp_zip" "$destination" \
+        --progress \
+        --stats-one-line \
+        --stats=1s \
+        --retries=3 \
+        --low-level-retries=10 \
+        --drive-chunk-size 128M \
+        --log-level=INFO
+
+    success "ZIP yedeklemesi tamamlandı: ${item_name}.zip"
+)
+
+main() {
+    local zip_mode=0
+    local item
+    local -a items=()
+
+    while (( $# > 0 )); do
+        case "$1" in
+            -h|--help)
+                show_help
+                exit 0
+                ;;
+            -V|--version)
+                show_version
+                exit 0
+                ;;
+            --zip|-z)
+                zip_mode=1
+                ;;
+            --)
+                shift
+                items+=("$@")
+                break
+                ;;
+            -*)
+                error "Bilinmeyen seçenek: $1"
+                info "Kullanım bilgisi için: ${PROGRAM_NAME} --help"
+                exit 2
+                ;;
+            *)
+                items+=("$1")
+                ;;
+        esac
+        shift
+    done
+
+    require_commands "$zip_mode"
+    acquire_lock
+    check_rclone_remote
+
+    if (( ${#items[@]} == 0 )); then
+        if (( zip_mode == 1 )); then
+            error "--zip kullanılırken en az bir dosya veya klasör belirtilmelidir."
+            info "Örnek: ${PROGRAM_NAME} --zip ~/Belgeler/Proje"
+            exit 1
+        fi
+        backup_obsidian
+    else
+        title "External bulut yedeklemesi"
+        for item in "${items[@]}"; do
+            if (( zip_mode == 1 )); then
+                backup_external_zipped_item "$item"
+            else
+                backup_external_item "$item"
+            fi
+        done
+    fi
+}
+
+main "$@"

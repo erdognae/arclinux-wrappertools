@@ -1,0 +1,577 @@
+#!/usr/bin/env bash
+
+set -Eeuo pipefail
+
+# Nessus Docker yoneticisi
+# - Arch Linux'ta Docker'i kurar ve servisini yonetir.
+# - Nessus konteynerini kurar, baslatir, durdurur ve izler.
+# - Konteyneri silmeden once dosya sistemi anlik goruntusunu yedekler.
+# - Docker grubundan cikarma secenegiyle parolasiz dogrudan erisimi sinirlar.
+#
+# Not: root veya sudo yetkisine sahip bir kullanicinin Docker'a dogrudan
+# mudahalesi teknik olarak engellenemez. Koruma modu kazara/parolasiz erisimi
+# azaltir; mutlak bir guvenlik siniri degildir.
+
+readonly SCRIPT_NAME="${0##*/}"
+readonly CONTAINER_NAME="nessus"
+readonly IMAGE_NAME="tenable/nessus:latest-ubuntu"
+readonly MANAGED_LABEL_KEY="io.local.nessus-manager"
+readonly MANAGED_LABEL_VALUE="nessus-docker-yonet"
+readonly HOST_PORT="8834"
+readonly CONTAINER_PORT="8834"
+readonly BIND_ADDRESS="127.0.0.1"
+
+if [[ -n "${SUDO_USER:-}" ]]; then
+    printf '%s\n' "Bu betigin tamamini sudo ile calistirmayin. Normal kullanici olarak calistirin; gerekli adimlarda sudo parolasi istenir." >&2
+    exit 1
+fi
+
+CALLING_USER="${USER:-$(id -un)}"
+
+CALLING_HOME="$(getent passwd "${CALLING_USER}" 2>/dev/null | cut -d: -f6 || true)"
+if [[ -z "${CALLING_HOME}" ]]; then
+    CALLING_HOME="${HOME}"
+fi
+
+readonly STATE_DIR="${XDG_STATE_HOME:-${CALLING_HOME}/.local/state}/nessus-docker-yonet"
+readonly BACKUP_DIR="${STATE_DIR}/backups"
+readonly LOCK_FILE="${STATE_DIR}/manager.lock"
+
+DOCKER_CMD=(docker)
+
+if [[ -t 1 ]]; then
+    readonly RED=$'\033[1;31m'
+    readonly GREEN=$'\033[1;32m'
+    readonly YELLOW=$'\033[1;33m'
+    readonly BLUE=$'\033[1;34m'
+    readonly BOLD=$'\033[1m'
+    readonly RESET=$'\033[0m'
+else
+    readonly RED="" GREEN="" YELLOW="" BLUE="" BOLD="" RESET=""
+fi
+
+info()    { printf '%s[Bilgi]%s %s\n' "${BLUE}" "${RESET}" "$*"; }
+success() { printf '%s[Tamam]%s %s\n' "${GREEN}" "${RESET}" "$*"; }
+warn()    { printf '%s[Uyari]%s %s\n' "${YELLOW}" "${RESET}" "$*" >&2; }
+die()     { printf '%s[Hata]%s %s\n' "${RED}" "${RESET}" "$*" >&2; exit 1; }
+
+as_root() {
+    if (( EUID == 0 )); then
+        "$@"
+    else
+        sudo "$@"
+    fi
+}
+
+prepare_state() {
+    mkdir -p "${BACKUP_DIR}"
+    chmod 700 "${STATE_DIR}" "${BACKUP_DIR}"
+    exec 9>"${LOCK_FILE}"
+    flock -n 9 || die "Baska bir ${SCRIPT_NAME} islemi halen calisiyor."
+}
+
+docker_installed() {
+    command -v docker >/dev/null 2>&1
+}
+
+select_docker_command() {
+    docker_installed || return 0
+
+    if (( EUID == 0 )); then
+        DOCKER_CMD=(docker)
+    elif docker info >/dev/null 2>&1; then
+        DOCKER_CMD=(docker)
+    else
+        DOCKER_CMD=(sudo docker)
+    fi
+}
+
+docker_ready() {
+    docker_installed || return 1
+    select_docker_command
+    "${DOCKER_CMD[@]}" info >/dev/null 2>&1
+}
+
+require_docker() {
+    docker_installed || die "Docker kurulu degil. Once '${SCRIPT_NAME} install' calistirilmali."
+    select_docker_command
+    "${DOCKER_CMD[@]}" info >/dev/null 2>&1 || \
+        die "Docker servisine erisilemiyor. '${SCRIPT_NAME} engine-start' denenebilir."
+}
+
+container_exists() {
+    "${DOCKER_CMD[@]}" container inspect "${CONTAINER_NAME}" >/dev/null 2>&1
+}
+
+container_running() {
+    [[ "$("${DOCKER_CMD[@]}" inspect -f '{{.State.Running}}' "${CONTAINER_NAME}" 2>/dev/null || true)" == "true" ]]
+}
+
+managed_container() {
+    local label
+    label="$("${DOCKER_CMD[@]}" inspect \
+        -f "{{ index .Config.Labels \"${MANAGED_LABEL_KEY}\" }}" \
+        "${CONTAINER_NAME}" 2>/dev/null || true)"
+    [[ "${label}" == "${MANAGED_LABEL_VALUE}" ]]
+}
+
+confirm_phrase() {
+    local expected="$1"
+    local answer
+
+    printf '%sOnaylamak icin tam olarak "%s" yazin:%s ' "${YELLOW}" "${expected}" "${RESET}"
+    read -r answer
+    [[ "${answer}" == "${expected}" ]] || die "Islem iptal edildi."
+}
+
+wait_for_docker() {
+    local attempt
+    select_docker_command
+    for attempt in {1..30}; do
+        if "${DOCKER_CMD[@]}" info >/dev/null 2>&1; then
+            return 0
+        fi
+        sleep 1
+    done
+    return 1
+}
+
+install_docker_engine() {
+    if ! docker_installed; then
+        command -v pacman >/dev/null 2>&1 || \
+            die "Otomatik Docker kurulumu yalnizca Arch Linux/pacman icin destekleniyor."
+        info "Docker paketi kuruluyor..."
+        as_root pacman -S --needed docker
+    else
+        info "Docker zaten kurulu."
+    fi
+
+    as_root systemctl enable --now docker.service
+    wait_for_docker || die "Docker servisi 30 saniye icinde hazir olmadi."
+    success "Docker servisi etkin ve calisiyor."
+}
+
+create_container() {
+    require_docker
+
+    if container_exists; then
+        die "${CONTAINER_NAME} adli konteyner zaten mevcut."
+    fi
+
+    info "Resmi Nessus imaji indiriliyor: ${IMAGE_NAME}"
+    "${DOCKER_CMD[@]}" pull "${IMAGE_NAME}"
+
+    info "Nessus konteyneri olusturuluyor..."
+    "${DOCKER_CMD[@]}" run \
+        --name "${CONTAINER_NAME}" \
+        --detach \
+        --restart unless-stopped \
+        --publish "${BIND_ADDRESS}:${HOST_PORT}:${CONTAINER_PORT}" \
+        --label "${MANAGED_LABEL_KEY}=${MANAGED_LABEL_VALUE}" \
+        "${IMAGE_NAME}" >/dev/null
+
+    success "Nessus calisiyor: https://localhost:${HOST_PORT}"
+    warn "Ilk kurulumda eklentilerin hazirlanmasi zaman alabilir."
+}
+
+install_all() {
+    install_docker_engine
+    select_docker_command
+    if container_exists; then
+        info "Nessus konteyneri zaten mevcut; yeniden olusturulmadi."
+        show_status
+    else
+        create_container
+    fi
+}
+
+start_container() {
+    require_docker
+    container_exists || die "Nessus konteyneri bulunamadi."
+    if container_running; then
+        info "Nessus zaten calisiyor."
+    else
+        "${DOCKER_CMD[@]}" start "${CONTAINER_NAME}" >/dev/null
+        success "Nessus baslatildi."
+    fi
+}
+
+stop_container() {
+    require_docker
+    container_exists || die "Nessus konteyneri bulunamadi."
+    if container_running; then
+        info "Nessus guvenli bicimde durduruluyor..."
+        "${DOCKER_CMD[@]}" stop --time 120 "${CONTAINER_NAME}" >/dev/null
+        success "Nessus durduruldu; konteyner ve veriler silinmedi."
+    else
+        info "Nessus zaten duruyor."
+    fi
+}
+
+restart_container() {
+    require_docker
+    container_exists || die "Nessus konteyneri bulunamadi."
+    "${DOCKER_CMD[@]}" restart --time 120 "${CONTAINER_NAME}" >/dev/null
+    success "Nessus yeniden baslatildi."
+}
+
+show_status() {
+    if ! docker_installed; then
+        warn "Docker kurulu degil."
+        return 0
+    fi
+
+    if ! docker_ready; then
+        warn "Docker kurulu fakat servis calismiyor veya erisim yok."
+        return 0
+    fi
+
+    if ! container_exists; then
+        warn "Nessus konteyneri bulunamadi."
+        return 0
+    fi
+
+    "${DOCKER_CMD[@]}" ps -a \
+        --filter "name=^/${CONTAINER_NAME}$" \
+        --format 'table {{.Names}}\t{{.Status}}\t{{.Ports}}\t{{.Image}}'
+
+    if managed_container; then
+        success "Konteyner bu betik tarafindan yonetiliyor."
+    else
+        warn "Konteyner yonetim etiketi tasimiyor; yikici islemler reddedilecek."
+    fi
+}
+
+show_logs() {
+    require_docker
+    container_exists || die "Nessus konteyneri bulunamadi."
+    info "Cikmak icin Ctrl+C kullanilabilir; bu, konteyneri durdurmaz."
+    "${DOCKER_CMD[@]}" logs --tail 200 --follow "${CONTAINER_NAME}"
+}
+
+open_web_ui() {
+    local url="https://localhost:${HOST_PORT}"
+    if command -v xdg-open >/dev/null 2>&1 && [[ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]]; then
+        xdg-open "${url}" >/dev/null 2>&1 &
+        success "Tarayici aciliyor: ${url}"
+    else
+        printf '%s\n' "${url}"
+    fi
+}
+
+pull_latest_image() {
+    require_docker
+    local old_id="" new_id
+
+    if container_exists; then
+        old_id="$("${DOCKER_CMD[@]}" inspect -f '{{.Image}}' "${CONTAINER_NAME}")"
+    fi
+
+    "${DOCKER_CMD[@]}" pull "${IMAGE_NAME}"
+    new_id="$("${DOCKER_CMD[@]}" image inspect -f '{{.Id}}' "${IMAGE_NAME}")"
+
+    if [[ -n "${old_id}" && "${old_id}" != "${new_id}" ]]; then
+        warn "Yeni imaj indirildi ancak calisan konteyner otomatik yenilenmedi."
+        warn "Tenable Docker depolama birimlerini desteklemedigi icin otomatik yeniden olusturma veri kaybina yol acabilir."
+    else
+        success "Kullanilan Nessus imaji guncel."
+    fi
+}
+
+backup_container() {
+    local restart_after="${1:-yes}"
+    local stamp backup_tag archive checksum
+    local was_running="no"
+
+    require_docker
+    container_exists || die "Yedeklenecek Nessus konteyneri bulunamadi."
+    managed_container || die "Yonetim etiketi olmayan konteyner yedeklenmeyecek."
+
+    stamp="$(date '+%Y%m%d-%H%M%S')"
+    backup_tag="nessus-managed-backup:${stamp}"
+    archive="${BACKUP_DIR}/nessus-snapshot_${stamp}.tar.gz"
+    checksum="${archive}.sha256"
+
+    if container_running; then
+        was_running="yes"
+        info "Tutarlı yedek icin Nessus gecici olarak durduruluyor..."
+        "${DOCKER_CMD[@]}" stop --time 120 "${CONTAINER_NAME}" >/dev/null
+    fi
+
+    info "Konteyner anlik goruntusu olusturuluyor..."
+    if ! "${DOCKER_CMD[@]}" commit "${CONTAINER_NAME}" "${backup_tag}" >/dev/null; then
+        [[ "${was_running}" == "yes" ]] && "${DOCKER_CMD[@]}" start "${CONTAINER_NAME}" >/dev/null || true
+        die "Anlik goruntu olusturulamadi; konteyner silinmedi."
+    fi
+
+    info "Yedek arsivleniyor; bu dosya birkac GB olabilir..."
+    if ! "${DOCKER_CMD[@]}" save "${backup_tag}" | gzip -1 >"${archive}"; then
+        rm -f -- "${archive}"
+        "${DOCKER_CMD[@]}" image rm "${backup_tag}" >/dev/null 2>&1 || true
+        [[ "${was_running}" == "yes" ]] && "${DOCKER_CMD[@]}" start "${CONTAINER_NAME}" >/dev/null || true
+        die "Yedek arsivi olusturulamadi; konteyner silinmedi."
+    fi
+
+    chmod 600 "${archive}"
+    (
+        cd "${BACKUP_DIR}"
+        sha256sum "${archive##*/}"
+    ) >"${checksum}"
+    chmod 600 "${checksum}"
+    "${DOCKER_CMD[@]}" image rm "${backup_tag}" >/dev/null 2>&1 || true
+
+    if [[ "${was_running}" == "yes" && "${restart_after}" == "yes" ]]; then
+        "${DOCKER_CMD[@]}" start "${CONTAINER_NAME}" >/dev/null
+    fi
+
+    success "Yedek olusturuldu: ${archive}"
+    warn "Yedek Nessus verileri ve yapilandirmasi icebilir; guvenli saklanmalidir."
+    LAST_BACKUP_PATH="${archive}"
+}
+
+latest_backup() {
+    find "${BACKUP_DIR}" -maxdepth 1 -type f -name 'nessus-snapshot_*.tar.gz' \
+        -printf '%T@ %p\n' 2>/dev/null | sort -nr | head -n 1 | cut -d' ' -f2-
+}
+
+restore_backup() {
+    local archive="${1:-}"
+    local filename stamp backup_tag checksum
+
+    require_docker
+    if container_exists; then
+        die "Geri yukleme icin once mevcut Nessus konteyneri kontrollu olarak kaldirilmalidir."
+    fi
+
+    if [[ -z "${archive}" ]]; then
+        archive="$(latest_backup)"
+    fi
+    [[ -n "${archive}" && -f "${archive}" ]] || die "Uygun Nessus yedegi bulunamadi."
+
+    filename="${archive##*/}"
+    if [[ "${filename}" =~ ^nessus-snapshot_([0-9]{8}-[0-9]{6})\.tar\.gz$ ]]; then
+        stamp="${BASH_REMATCH[1]}"
+    else
+        die "Yedek dosyasi bu betigin adlandirma bicimine uymuyor."
+    fi
+    backup_tag="nessus-managed-backup:${stamp}"
+    checksum="${archive}.sha256"
+
+    [[ -f "${checksum}" ]] || die "SHA-256 dogrulama dosyasi bulunamadi: ${checksum}"
+    (
+        cd "$(dirname "${archive}")"
+        sha256sum -c "${checksum##*/}"
+    ) || die "Yedek butunluk kontrolu basarisiz."
+
+    info "Yedek imaj Docker'a yukleniyor..."
+    gzip -dc -- "${archive}" | "${DOCKER_CMD[@]}" load >/dev/null
+
+    "${DOCKER_CMD[@]}" run \
+        --name "${CONTAINER_NAME}" \
+        --detach \
+        --restart unless-stopped \
+        --publish "${BIND_ADDRESS}:${HOST_PORT}:${CONTAINER_PORT}" \
+        --label "${MANAGED_LABEL_KEY}=${MANAGED_LABEL_VALUE}" \
+        "${backup_tag}" >/dev/null
+
+    success "Nessus yedekten geri yuklendi ve baslatildi."
+}
+
+remove_container() {
+    require_docker
+    container_exists || die "Nessus konteyneri zaten mevcut degil."
+    managed_container || die "Yonetim etiketi olmayan konteyner silinmeyecek."
+
+    warn "Bu islem Nessus konteynerini silecek. Once zorunlu yedek alinacak."
+    confirm_phrase "NESSUS SIL"
+
+    backup_container no
+    "${DOCKER_CMD[@]}" rm "${CONTAINER_NAME}" >/dev/null
+    success "Nessus konteyneri kaldirildi. Geri yukleme yedegi korundu: ${LAST_BACKUP_PATH}"
+}
+
+engine_start() {
+    docker_installed || die "Docker kurulu degil."
+    as_root systemctl start docker.service
+    wait_for_docker || die "Docker servisi baslatilamadi."
+    success "Docker motoru baslatildi."
+}
+
+engine_stop() {
+    docker_installed || die "Docker kurulu degil."
+    if ! docker_ready; then
+        info "Docker motoru zaten duruyor veya servise erisilemiyor."
+        return 0
+    fi
+
+    local running_names
+    running_names="$("${DOCKER_CMD[@]}" ps --format '{{.Names}}' || true)"
+
+    if [[ -n "${running_names}" ]]; then
+        warn "Docker motorunun durmasindan etkilenecek calisan konteynerler:"
+        printf '%s\n' "${running_names}"
+    fi
+    confirm_phrase "DOCKER DURDUR"
+    as_root systemctl stop docker.service docker.socket
+    success "Docker motoru durduruldu. Konteyner verileri silinmedi."
+}
+
+engine_uninstall() {
+    docker_installed || die "Docker zaten kurulu degil."
+    command -v pacman >/dev/null 2>&1 || \
+        die "Otomatik paket kaldirma yalnizca Arch Linux/pacman icin destekleniyor."
+
+    if ! docker_ready; then
+        info "Konteyner denetimi icin Docker motoru gecici olarak baslatiliyor..."
+        as_root systemctl start docker.service
+        wait_for_docker || die "Docker baslatilamadi; konteynerler denetlenmeden paket kaldirilmadi."
+    fi
+    select_docker_command
+
+    if "${DOCKER_CMD[@]}" info >/dev/null 2>&1; then
+        local all_containers
+        all_containers="$("${DOCKER_CMD[@]}" ps -a --format '{{.Names}}' || true)"
+        if [[ -n "${all_containers}" ]]; then
+            warn "Docker kaldirilmadan once su konteynerler ele alinmali:"
+            printf '%s\n' "${all_containers}"
+            die "Konteynerler varken Docker paketi kaldirilmadi. Nessus icin once 'remove' kullanilabilir."
+        fi
+    fi
+
+    warn "Docker paketi sistemden kaldirilacak. /var/lib/docker otomatik silinmeyecek."
+    confirm_phrase "DOCKER PAKETINI KALDIR"
+    as_root systemctl disable --now docker.service docker.socket 2>/dev/null || true
+    as_root pacman -Rns docker
+    success "Docker paketi kaldirildi; Docker veri dizini bilerek silinmedi."
+}
+
+enable_protection() {
+    if ! getent group docker >/dev/null 2>&1; then
+        success "docker grubu bulunmuyor; parolasiz Docker erisimi etkin degil."
+        return 0
+    fi
+
+    if id -nG "${CALLING_USER}" | tr ' ' '\n' | grep -Fxq docker; then
+        warn "${CALLING_USER}, docker grubundan cikarilacak. Betik gerektiginde sudo parolasi isteyecek."
+        confirm_phrase "KORUMAYI ETKINLESTIR"
+        as_root gpasswd -d "${CALLING_USER}" docker
+        success "Koruma etkinlestirildi. Degisiklik yeni oturumda tamamen uygulanir."
+    else
+        success "Koruma zaten etkin: ${CALLING_USER} docker grubunda degil."
+    fi
+
+    warn "sudo/root yetkisi bulunan kisi yine dogrudan Docker komutu calistirabilir."
+}
+
+disable_protection() {
+    getent group docker >/dev/null 2>&1 || die "docker grubu bulunamadi."
+    warn "docker grubu root esdegeri yetki verir ve betik disinda Docker erisimini acar."
+    confirm_phrase "DOGRUDAN ERISIMI AC"
+    as_root gpasswd -a "${CALLING_USER}" docker
+    success "${CALLING_USER} docker grubuna eklendi. Yeni oturum acilmalidir."
+}
+
+show_help() {
+    cat <<EOF
+${BOLD}Kullanim:${RESET} ${SCRIPT_NAME} [komut]
+
+  install             Docker'i ve Nessus konteynerini kur
+  start               Nessus konteynerini baslat
+  stop                Nessus konteynerini durdur; verileri silme
+  restart             Nessus konteynerini yeniden baslat
+  status              Docker/Nessus durumunu goster
+  logs                Nessus loglarini canli izle
+  open                https://localhost:${HOST_PORT} adresini ac
+  pull                 En yeni resmi imaji indir; konteyneri degistirme
+  backup               Konteyneri durdurup yedekle, sonra durumunu geri getir
+  restore [dosya]      Verilen veya en yeni yedegi geri yukle
+  remove               Zorunlu yedekten sonra Nessus konteynerini kaldir
+  engine-start         Docker motorunu baslat
+  engine-stop          Onaydan sonra Docker motorunu durdur
+  engine-uninstall     Konteyner yoksa Docker paketini kaldir
+  protect              Kullaniciyi docker grubundan cikar
+  unprotect            Kullaniciyi docker grubuna yeniden ekle
+  help                 Bu yardimi goster
+
+Komut verilmezse etkilesimli menu acilir.
+EOF
+}
+
+interactive_menu() {
+    while true; do
+        printf '\n%sNessus Docker Yoneticisi%s\n' "${BOLD}" "${RESET}"
+        printf '%s\n' \
+            ' 1) Kur / eksikleri tamamla' \
+            ' 2) Baslat' \
+            ' 3) Durdur' \
+            ' 4) Yeniden baslat' \
+            ' 5) Durum' \
+            ' 6) Loglari izle' \
+            ' 7) Web arayuzunu ac' \
+            ' 8) Guncel imaji indir' \
+            ' 9) Yedek al' \
+            '10) En yeni yedegi geri yukle' \
+            '11) Nessus konteynerini kontrollu kaldir' \
+            '12) Docker motorunu baslat' \
+            '13) Docker motorunu durdur' \
+            '14) Docker paketini kaldir' \
+            '15) Koruma modunu etkinlestir' \
+            '16) Koruma modunu kapat' \
+            ' 0) Cikis'
+        printf 'Secim: '
+
+        local choice
+        read -r choice
+        case "${choice}" in
+            1) install_all ;;
+            2) start_container ;;
+            3) stop_container ;;
+            4) restart_container ;;
+            5) show_status ;;
+            6) show_logs ;;
+            7) open_web_ui ;;
+            8) pull_latest_image ;;
+            9) backup_container yes ;;
+            10) restore_backup ;;
+            11) remove_container ;;
+            12) engine_start ;;
+            13) engine_stop ;;
+            14) engine_uninstall ;;
+            15) enable_protection ;;
+            16) disable_protection ;;
+            0) exit 0 ;;
+            *) warn "Gecersiz secim." ;;
+        esac
+    done
+}
+
+main() {
+    case "${1:-}" in
+        help|-h|--help) show_help; return 0 ;;
+    esac
+
+    prepare_state
+
+    case "${1:-}" in
+        "") interactive_menu ;;
+        install) install_all ;;
+        start) start_container ;;
+        stop) stop_container ;;
+        restart) restart_container ;;
+        status) show_status ;;
+        logs) show_logs ;;
+        open) open_web_ui ;;
+        pull) pull_latest_image ;;
+        backup) backup_container yes ;;
+        restore) restore_backup "${2:-}" ;;
+        remove) remove_container ;;
+        engine-start) engine_start ;;
+        engine-stop) engine_stop ;;
+        engine-uninstall) engine_uninstall ;;
+        protect) enable_protection ;;
+        unprotect) disable_protection ;;
+        *) show_help; die "Bilinmeyen komut: $1" ;;
+    esac
+}
+
+main "$@"

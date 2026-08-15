@@ -1,0 +1,296 @@
+#!/usr/bin/env bash
+
+set -Eeuo pipefail
+
+readonly CONTAINER_NAME="tor-browser"
+readonly IMAGE="kasmweb/tor-browser:1.19.0"
+readonly HOST="127.0.0.1"
+readonly PORT="6901"
+readonly ADDRESS="https://${HOST}:${PORT}"
+
+STARTED_BY_SCRIPT=0
+
+if [[ -t 1 && -z ${NO_COLOR:-} ]]; then
+    RED=$'\033[1;31m'
+    GREEN=$'\033[1;32m'
+    YELLOW=$'\033[1;33m'
+    BLUE=$'\033[1;34m'
+    CYAN=$'\033[1;36m'
+    RESET=$'\033[0m'
+else
+    RED=''
+    GREEN=''
+    YELLOW=''
+    BLUE=''
+    CYAN=''
+    RESET=''
+fi
+
+info()    { printf '%s%s%s\n' "$BLUE" "$*" "$RESET"; }
+success() { printf '%s%s%s\n' "$GREEN" "$*" "$RESET"; }
+warn()    { printf '%s%s%s\n' "$YELLOW" "$*" "$RESET" >&2; }
+error()   { printf '%sHata: %s%s\n' "$RED" "$*" "$RESET" >&2; }
+
+die() {
+    error "$*"
+    exit 1
+}
+
+container_exists() {
+    docker container inspect "$CONTAINER_NAME" >/dev/null 2>&1
+}
+
+container_running() {
+    [[ $(docker container inspect --format '{{.State.Running}}' \
+        "$CONTAINER_NAME" 2>/dev/null || true) == "true" ]]
+}
+
+check_requirements() {
+    command -v docker >/dev/null 2>&1 || \
+        die "Docker bulunamadı. Önce Docker kurulmalıdır."
+
+    docker info >/dev/null 2>&1 || \
+        die "Docker servisine erişilemiyor. Servis ve kullanıcı yetkileri kontrol edilmelidir."
+}
+
+prompt_password() {
+    local password
+
+    if [[ ! -t 0 ]]; then
+        die "Parola etkileşimli terminalden girilmelidir."
+    fi
+
+    while true; do
+        printf '%sVNC parolası:%s ' "$CYAN" "$RESET" >&2
+        if ! IFS= read -rs password; then
+            printf '\n' >&2
+            die "Parola okunamadı."
+        fi
+        printf '\n' >&2
+
+        if [[ -n $password ]]; then
+            VNC_PASSWORD=$password
+            return 0
+        fi
+
+        warn "Parola boş bırakılamaz."
+    done
+}
+
+wait_until_ready() {
+    local attempt
+
+    if ! command -v curl >/dev/null 2>&1; then
+        warn "curl bulunamadığı için web arayüzünün hazır olduğu doğrulanamadı."
+        return 0
+    fi
+
+    printf '%sWeb arayüzü bekleniyor%s' "$BLUE" "$RESET"
+    for ((attempt = 1; attempt <= 30; attempt++)); do
+        if curl --insecure --fail --silent --show-error \
+            --max-time 2 "$ADDRESS" >/dev/null 2>&1; then
+            printf '\n'
+            success "Web arayüzü hazır."
+            return 0
+        fi
+
+        if ! container_running; then
+            printf '\n'
+            STARTED_BY_SCRIPT=0
+            error "Konteyner başlatıldıktan sonra durdu. Son kayıtlar:"
+            docker logs --tail 30 "$CONTAINER_NAME" 2>&1 || true
+            return 1
+        fi
+
+        printf '.'
+        sleep 1
+    done
+
+    printf '\n'
+    warn "Konteyner çalışıyor ancak web arayüzü 30 saniye içinde yanıt vermedi."
+}
+
+start_tor() {
+    local container_id
+
+    if container_running; then
+        warn "Tor Browser zaten çalışıyor; mevcut konteyner kullanılacak."
+        return 0
+    fi
+
+    if container_exists; then
+        die "'$CONTAINER_NAME' adlı durmuş bir konteyner var. Önce 'docker rm $CONTAINER_NAME' ile kaldırılmalıdır."
+    fi
+
+    prompt_password
+    info "Tor Browser başlatılıyor..."
+
+    # Parola, komut satırı argümanlarında görünmemesi için stdin üzerinden iletilir.
+    if ! container_id=$(
+        printf 'VNC_PW=%s\n' "$VNC_PASSWORD" |
+            docker run -d --rm \
+                --name "$CONTAINER_NAME" \
+                --shm-size=512m \
+                --publish "${HOST}:${PORT}:6901" \
+                --env-file /dev/stdin \
+                "$IMAGE"
+    ); then
+        unset VNC_PASSWORD
+        die "Konteyner başlatılamadı. Docker çıktısı yukarıda gösterildi."
+    fi
+
+    unset VNC_PASSWORD
+    STARTED_BY_SCRIPT=1
+    success "Tor Browser başlatıldı (${container_id:0:12})."
+
+    if ! wait_until_ready; then
+        return 1
+    fi
+}
+
+stop_tor() {
+    if ! container_exists; then
+        warn "Tor Browser konteyneri zaten kapalı."
+        STARTED_BY_SCRIPT=0
+        return 0
+    fi
+
+    info "Tor Browser durduruluyor..."
+    if docker stop --time 10 "$CONTAINER_NAME" >/dev/null; then
+        STARTED_BY_SCRIPT=0
+        success "Konteyner durduruldu. --rm ile oluşturulduysa otomatik olarak silindi."
+    else
+        error "Konteyner durdurulamadı."
+        return 1
+    fi
+}
+
+cleanup() {
+    local exit_code=$?
+
+    if ((STARTED_BY_SCRIPT == 1)); then
+        printf '\n'
+        stop_tor || true
+    fi
+
+    return "$exit_code"
+}
+
+show_status() {
+    local status image
+
+    if container_running; then
+        status=$(docker container inspect --format '{{.State.Status}}' "$CONTAINER_NAME")
+        image=$(docker container inspect --format '{{.Config.Image}}' "$CONTAINER_NAME")
+        success "Tor Browser çalışıyor."
+        printf 'Durum : %s\nImage : %s\nAdres : %s\n' "$status" "$image" "$ADDRESS"
+    elif container_exists; then
+        warn "Konteyner mevcut ancak çalışmıyor."
+    else
+        warn "Tor Browser çalışmıyor."
+    fi
+}
+
+show_logs() {
+    local line_count=${1:-50}
+
+    [[ $line_count =~ ^[1-9][0-9]*$ ]] || {
+        error "Kayıt satırı sayısı pozitif bir tam sayı olmalıdır."
+        return 1
+    }
+
+    if ! container_exists; then
+        error "Kayıtları gösterilecek bir konteyner yok."
+        return 1
+    fi
+
+    docker logs --tail "$line_count" "$CONTAINER_NAME"
+}
+
+open_browser() {
+    if ! container_running; then
+        error "Önce Tor Browser konteyneri başlatılmalıdır."
+        return 1
+    fi
+
+    if ! command -v xdg-open >/dev/null 2>&1; then
+        error "xdg-open bulunamadı. Adres elle açılabilir: $ADDRESS"
+        return 1
+    fi
+
+    nohup xdg-open "$ADDRESS" >/dev/null 2>&1 &
+    success "Tarayıcı açma isteği gönderildi."
+}
+
+show_help() {
+    printf '%sKomutlar%s\n' "$CYAN" "$RESET"
+    printf '  %sopen%s       Web arayüzünü varsayılan tarayıcıda açar.\n' "$GREEN" "$RESET"
+    printf '  %sstatus%s     Konteynerin durumunu ve kullandığı image\x27ı gösterir.\n' "$GREEN" "$RESET"
+    printf '  %slogs [N]%s   Son N kayıt satırını gösterir; varsayılan 50\x27dir.\n' "$GREEN" "$RESET"
+    printf '  %sstop%s       Konteyneri durdurur.\n' "$YELLOW" "$RESET"
+    printf '  %sstart%s      Kapalı konteyneri yeni parola ile başlatır.\n' "$GREEN" "$RESET"
+    printf '  %shelp%s       Bu yardım metnini gösterir.\n' "$GREEN" "$RESET"
+    printf '  %squit%s       Programdan çıkar.\n' "$RED" "$RESET"
+}
+
+command_loop() {
+    local command argument extra
+
+    printf '\n%sAdres:%s %s\n' "$CYAN" "$RESET" "$ADDRESS"
+    printf '%sKullanıcı:%s kasm_user\n\n' "$CYAN" "$RESET"
+    show_help
+
+    while true; do
+        printf '\n%stor>%s ' "$CYAN" "$RESET"
+
+        if ! IFS=' ' read -r command argument extra; then
+            printf '\n'
+            break
+        fi
+
+        case "${command,,}" in
+            open)
+                open_browser || true
+                ;;
+            status)
+                show_status || true
+                ;;
+            logs)
+                if [[ -n ${extra:-} ]]; then
+                    error "Kullanım: logs [satır_sayısı]"
+                else
+                    show_logs "${argument:-50}" || true
+                fi
+                ;;
+            stop)
+                stop_tor || true
+                ;;
+            start)
+                start_tor || true
+                ;;
+            help|h|'?')
+                show_help
+                ;;
+            quit|exit|q)
+                break
+                ;;
+            '')
+                ;;
+            *)
+                error "Bilinmeyen komut: $command. Komutları görmek için 'help' yazılabilir."
+                ;;
+        esac
+    done
+}
+
+main() {
+    check_requirements
+    start_tor
+    command_loop
+}
+
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM HUP
+
+main "$@"
