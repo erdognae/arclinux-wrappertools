@@ -1,0 +1,1610 @@
+#!/usr/bin/env bash
+# rftw - Arch Linux friendly Docker wrapper for reconFTW
+# Project: https://github.com/six2dez/reconftw
+
+set -Eeuo pipefail
+IFS=$'\n\t'
+umask 077
+
+readonly RFTW_VERSION="1.0.0"
+readonly PROG="${0##*/}"
+readonly USER_HOME="${HOME:?HOME environment variable is required}"
+readonly CONFIG_ROOT="${XDG_CONFIG_HOME:-${USER_HOME}/.config}/rftw"
+readonly DATA_ROOT="${XDG_DATA_HOME:-${USER_HOME}/.local/share}/rftw"
+readonly STATE_ROOT="${XDG_STATE_HOME:-${USER_HOME}/.local/state}/rftw"
+readonly DEFAULT_OUTPUT_ROOT="${DATA_ROOT}/Recon"
+readonly MAIN_CONFIG="${CONFIG_ROOT}/reconftw.cfg"
+readonly ENV_FILE="${CONFIG_ROOT}/secrets.env"
+readonly INTEGRATIONS_ROOT="${CONFIG_ROOT}/integrations"
+readonly SUBFINDER_CONFIG="${INTEGRATIONS_ROOT}/subfinder/provider-config.yaml"
+readonly AMASS_CONFIG="${INTEGRATIONS_ROOT}/amass/config.ini"
+readonly NOTIFY_CONFIG="${INTEGRATIONS_ROOT}/notify/provider-config.yaml"
+readonly GITHUB_TOKENS="${INTEGRATIONS_ROOT}/tokens/github_tokens.txt"
+readonly GITLAB_TOKENS="${INTEGRATIONS_ROOT}/tokens/gitlab_tokens.txt"
+readonly DEFAULT_IMAGE="${RECONFTW_IMAGE:-six2dez/reconftw:main}"
+readonly CONFIG_URL="https://raw.githubusercontent.com/six2dez/reconftw/main/reconftw.cfg"
+readonly MANAGED_LABEL="io.rftw.managed"
+
+if [[ -t 1 && -z "${NO_COLOR:-}" && "${TERM:-dumb}" != "dumb" ]]; then
+  readonly C_RESET=$'\033[0m'
+  readonly C_BOLD=$'\033[1m'
+  readonly C_DIM=$'\033[2m'
+  readonly C_RED=$'\033[31m'
+  readonly C_GREEN=$'\033[32m'
+  readonly C_YELLOW=$'\033[33m'
+  readonly C_BLUE=$'\033[34m'
+  readonly C_MAGENTA=$'\033[35m'
+  readonly C_CYAN=$'\033[36m'
+else
+  readonly C_RESET="" C_BOLD="" C_DIM="" C_RED="" C_GREEN=""
+  readonly C_YELLOW="" C_BLUE="" C_MAGENTA="" C_CYAN=""
+fi
+
+info() { printf '%s[i]%s %s\n' "$C_BLUE" "$C_RESET" "$*"; }
+ok() { printf '%s[+]%s %s\n' "$C_GREEN" "$C_RESET" "$*"; }
+warn() { printf '%s[!]%s %s\n' "$C_YELLOW" "$C_RESET" "$*" >&2; }
+die() {
+  printf '%s[-]%s %s\n' "$C_RED" "$C_RESET" "$*" >&2
+  exit 1
+}
+
+heading() {
+  printf '\n%s%s%s\n' "$C_BOLD$C_CYAN" "$*" "$C_RESET"
+}
+
+print_banner() {
+  printf '%s' "$C_MAGENTA$C_BOLD"
+  printf '  ____  _____ _____        __\n'
+  printf ' |  _ \\|  ___|_   _|_    / /\n'
+  printf ' | |_) | |_    | | \\ \\  / / \n'
+  printf ' |  _ <|  _|   | |  \\ \\/ /  \n'
+  printf ' |_| \\_\\_|     |_|   \\__/   \n'
+  printf '%sDocker wrapper for reconFTW %s%s\n\n' "$C_RESET$C_DIM" "$RFTW_VERSION" "$C_RESET"
+}
+
+usage() {
+  print_banner
+  cat <<'EOF'
+KULLANIM
+  rftw <komut> [seçenekler]
+
+ANA KOMUTLAR
+  setup                 Dizinleri oluştur, resmî Docker imajını çek ve ana
+                        reconftw.cfg dosyasını indir.
+  scan                  Kolay ve güvenli tarama arayüzü.
+  raw                   reconFTW argümanlarını değiştirmeden konteynıra geçir.
+  doctor                Docker, imaj, yapılandırma ve izinleri denetle.
+  health                İmaj içindeki reconFTW sağlık denetimini çalıştır.
+  check-tools           İmaj içindeki araçların kurulumunu doğrula.
+  pull                  Resmî Docker imajını güncelle.
+  config                Ana yapılandırmayı göster/düzenle/indir.
+  secrets               API sırlarını güvenli env dosyasında yönet.
+  integrations          Subfinder, Amass, Notify ve token dosyalarını yönet.
+  functions             -c ile çağrılabilen özel işlevleri listele.
+  jobs                  rftw tarafından başlatılan konteynırları listele.
+  logs <ad> [-f]        Bir taramanın günlüklerini göster/takip et.
+  stop <ad>             Çalışan bir rftw konteynırını durdur.
+  remove <ad>           Durmuş bir rftw konteynırını kaldır.
+  results [hedef]       Sonuç dizinlerini veya bir hedefin yolunu göster.
+  shell                 Yapılandırmalar bağlıyken imajda Bash aç.
+  self-install          Scripti ~/.local/bin/rftw olarak kur.
+  version               Wrapper ve Docker imajı bilgisini göster.
+  help                  Bu yardımı göster.
+
+HIZLI BAŞLANGIÇ (ARCH LINUX)
+  1. Docker henüz kurulu değilse:
+       sudo pacman -S --needed docker docker-buildx curl
+       sudo systemctl enable --now docker.service
+
+     Docker grubunu kullanmak istenirse (grup, kök yetkisine yakın güç verir):
+       sudo usermod -aG docker "$USER"
+     Ardından oturum kapatılıp yeniden açılır. Daha sıkı izolasyon için Docker
+     rootless modu tercih edilebilir.
+
+  2. Wrapper kurulup hazırlanır:
+       chmod +x ./rftw.sh
+       ./rftw.sh self-install
+       rftw setup
+       rftw doctor
+
+  3. İzinli bir hedefte önce pasif keşif yapılır:
+       rftw scan -d example.com --mode passive
+
+  4. Aktif keşif açık yetki onayıyla çalıştırılır:
+       rftw scan -d example.com --mode recon --ack-scope
+
+SCAN — HEDEF SEÇENEKLERİ
+  -d, --domain HEDEF       Alan adı, alt alan adı, IP veya CIDR.
+  -l, --list DOSYA         Satır başına bir hedef/URL içeren dosya.
+  --project AD             Çoklu hedef çıktısını Recon/AD altında gruplar (-m).
+  -i, --in-scope DOSYA     Yalnızca dosyadaki kapsam kalıplarını tutar.
+  -x, --out-scope DOSYA    Dosyadaki hedef/kalıpları kapsam dışında bırakır.
+
+SCAN — MODLAR
+  --mode recon             Standart keşif: alt alan + web + hafif kontroller.
+                            Aktiftir. Genellikle 1–4 saat sürer. Varsayılandır.
+  --mode subdomains        Alt alan keşfi ve DNS çözümleme; web analizi yok.
+  --mode passive           Pasif kaynaklar ve OSINT; hedefe doğrudan tarama yok.
+  --mode all               Tam keşif + XSS/SQLi/SSRF/LFI/SSTI vb. kontroller.
+                            Müdahalecidir; --ack-intrusive ayrıca zorunludur.
+  --mode web               -l ile verilen URL’lerde yalnızca web analizi.
+  --mode osint             WHOIS, e-posta, dork, meta veri ve açık kaynak bilgisi.
+  --mode zen               Standart keşif, daha sade terminal çıktısı.
+  --function AD            Tek reconFTW işlevi çalıştırır (-c). Liste için:
+                            rftw functions
+
+SCAN — PROFİL VE PERFORMANS
+  --profile default        Yerel reconftw.cfg dosyasını kullanır (varsayılan).
+  --profile quick          İmajdaki hızlı/hafif profili kullanır.
+  --profile full           İmajdaki geniş ve ayrıntılı profili kullanır.
+  --profile stealth        İmajdaki düşük gürültülü profili kullanır.
+  --profile DOSYA          Özel bir host cfg dosyasını salt okunur bağlar.
+  -q, --rate SAYI          Nuclei/ffuf/httpx için genel istek/saniye sınırı.
+  --deep                   Büyük wordlist ve daha derin yinelemeli keşif.
+  --adaptive-rate          429/503 yanıtlarında hızı otomatik azaltıp toparlar.
+  --parallel               Bağımsız işleri paralel çalıştırır (genelde varsayılan).
+  --no-parallel            Hata ayıklama/düşük RAM için sıralı çalışma.
+  --parallel-log SEVİYE    summary, tail veya full.
+  --cpus SAYI              Docker CPU sınırı; ör. 4 veya 2.5.
+  --memory BOYUT           Docker RAM sınırı; ör. 8g.
+  --network AĞ             bridge (varsayılan), host, none veya Docker ağı.
+
+SCAN — YİNELEME, RAPOR VE GÜNLÜK
+  --incremental            Yalnızca önceki çalışmadan sonra bulunanları tara.
+  --quick-rescan           Yeni varlık yoksa ağır aşamaları atla.
+  --force                  Hedefin tamamlanma işaretlerini temizleyip yeniden tara.
+  --dry-run                Komutları göster; tarama araçlarını çalıştırma.
+  --monitor                Aynı hedefte tekrarlanan izleme döngüsü.
+  --monitor-interval DK     Döngüler arasındaki dakika.
+  --monitor-cycles SAYI     Döngü sayısı; 0 sonsuz.
+  --report-only            Tarama yapmadan mevcut veriden raporu yeniden üret.
+  --export TÜR             json, html, csv veya all.
+  --no-report              Çalışma sonu rapor üretimini kapat.
+  --ai                     Yerel model yapılandırılmışsa AI raporu üret (-y).
+  --refresh-cache          Resolver/wordlist önbelleğini yenile.
+  --gen-resolvers          dnsvalidator ile yeni resolver listesi oluştur.
+  --show-cache             Önbellekten atlanan adımları terminalde göster.
+  --quiet                  Yalnızca hata ve son özeti göster.
+  --verbose                Ayrıntılı/hata ayıklama çıktısı.
+  --no-color               reconFTW renklerini kapat.
+  --log-format TÜR         plain, jsonl veya jsonl-strict.
+  --parallel-log TÜR       summary, tail veya full.
+  --banner / --no-banner   reconFTW başlangıç başlığını aç/kapat.
+  --legal                  reconFTW yetkilendirme uyarısını yazdır.
+
+SCAN — KONTEYNIR VE ÇIKTI
+  -o, --output DİZİN       Host sonuç kökü. /reconftw/Recon olarak bağlanır.
+  --container-name AD      Docker konteynır adı.
+  --detach                 Arka planda başlat; konteynırı iş bitince de saklar.
+  --keep                   Ön planda bitince konteynırı otomatik kaldırma.
+  --bind-ro HOST CONTAINER Ek bir dosya/dizini salt okunur bağla.
+  --ack-scope              Hedef için açık test izni bulunduğunu onaylar.
+  --ack-intrusive          Payload/kimlik denemeli kontrollerin ayrıca onayı.
+  --                       Kalan argümanları doğrudan reconFTW’ye geçirir.
+
+ÖRNEKLER
+  # Pasif ve düşük gürültülü başlangıç
+  rftw scan -d example.com --mode passive --profile stealth
+
+  # Standart izinli keşif, 30 istek/sn, tüm rapor türleri
+  rftw scan -d example.com --mode recon --rate 30 \
+    --adaptive-rate --export all --ack-scope
+
+  # Çoklu hedef, quick profil ve kapsam dışı kalıplar
+  rftw scan -l ./targets.txt --project ders-labi --mode recon \
+    --profile quick -x ./out-of-scope.txt --ack-scope
+
+  # Bilinen URL listesinde yalnız web analizi
+  rftw scan -l ./urls.txt --mode web --profile stealth --ack-scope
+
+  # Tam ve müdahaleci değerlendirme; yalnız yazılı izinli laboratuvar için
+  rftw scan -d lab.example --mode all --deep --rate 10 \
+    --ack-scope --ack-intrusive
+
+  # Belirli bir modülü yeniden çalıştırma
+  rftw scan -d example.com --function screenshot --ack-scope
+  rftw scan -d lab.example --function nuclei_check \
+    --ack-scope --ack-intrusive
+
+  # Önizleme: ağ taraması yapmadan planlanan komutlar
+  rftw scan -d example.com --mode recon --dry-run --verbose
+
+  # Arka planda 24 döngü, her 60 dakikada bir izleme
+  rftw scan -d example.com --mode recon --monitor \
+    --monitor-interval 60 --monitor-cycles 24 --detach --ack-scope
+  rftw jobs
+  rftw logs -f <konteynır-adı>
+
+  # Mevcut tarama verilerinden raporları yeniden oluşturma
+  rftw scan -d example.com --report-only --export all
+
+  # İleri düzey: henüz wrapper’a eklenmemiş reconFTW bayrağı
+  rftw scan -d example.com --mode recon --ack-scope -- --yeni-bayrak
+
+API VE ENTEGRASYON ÖZETİ
+  rftw secrets set SHODAN_API_KEY
+  rftw secrets set WHOISXML_API
+  rftw secrets set PDCP_API_KEY
+  rftw secrets set XSS_SERVER
+  rftw secrets set COLLAB_SERVER
+  rftw secrets list                 # Değerleri değil yalnız ad/durumu gösterir
+
+  rftw integrations edit subfinder  # provider-config.yaml
+  rftw integrations edit amass      # config.ini
+  rftw integrations edit notify     # provider-config.yaml
+  rftw integrations edit github     # Satır başına bir token
+  rftw integrations edit gitlab     # Satır başına bir token
+
+  Sırlar Docker imajına yazılmaz. secrets.env, chmod 600 ile tutulur ve
+  docker --env-file üzerinden çalışma anında aktarılır. Entegrasyon dosyaları
+  konteynıra salt okunur bağlanır. Tokenlar yardım/list çıktısında gösterilmez.
+
+RAW MODU
+  rftw raw [wrapper seçenekleri] -- <reconFTW argümanları>
+
+  Wrapper seçenekleri: --output, --container-name, --detach, --keep, --cpus,
+  --memory, --network, --bind-ro HOST CONTAINER, --ack-scope,
+  --ack-intrusive. Host dosyalarını reconFTW’ye vermek için --bind-ro gerekir:
+
+  rftw raw --ack-scope \
+    --bind-ro "$PWD/targets.txt" /reconftw/input/targets.txt -- \
+    -l /reconftw/input/targets.txt -r
+
+GÜVENLİK NOTLARI
+  * Yalnız sahibine ait veya açıkça yazılı izin alınmış hedefler taranmalıdır.
+  * --mode all saldırı payloadları gönderir ve WAF/IDS uyarısı oluşturabilir.
+  * Docker grubu host üzerinde kök yetkisine yakın güç sağlar; rootless Docker
+    sonuç dosyalarının sahipliğini de daha temiz yönetir.
+  * API anahtarları komut satırına yazılmamalıdır; shell geçmişi ve süreç listesi
+    üzerinden sızabilir. Bunun yerine `rftw secrets set ...` kullanılmalıdır.
+  * Çıktılar hassas keşif verisi içerebilir; varsayılan dizin kullanıcıya özeldir.
+
+YOLLAR
+  Ana config:      ~/.config/rftw/reconftw.cfg
+  Sırlar:          ~/.config/rftw/secrets.env
+  Entegrasyonlar:  ~/.config/rftw/integrations/
+  Sonuçlar:        ~/.local/share/rftw/Recon/
+
+ORTAM DEĞİŞKENLERİ
+  RECONFTW_IMAGE    Alternatif imaj/etiket (varsayılan six2dez/reconftw:main).
+  XDG_CONFIG_HOME, XDG_DATA_HOME, XDG_STATE_HOME standart XDG yolları.
+  NO_COLOR          Wrapper renklerini kapatır.
+EOF
+}
+
+scan_usage() {
+  cat <<'EOF'
+Kullanım: rftw scan (-d HEDEF | -l DOSYA) [--mode MOD] [seçenekler]
+
+En yaygın örnekler:
+  rftw scan -d example.com --mode passive
+  rftw scan -d example.com --mode recon --ack-scope
+  rftw scan -d lab.example --mode all --ack-scope --ack-intrusive
+
+Tüm açıklamalar ve örnekler: rftw help
+EOF
+}
+
+arch_docker_help() {
+  cat >&2 <<'EOF'
+Arch Linux kurulumu:
+  sudo pacman -S --needed docker docker-buildx curl
+  sudo systemctl enable --now docker.service
+
+Docker grubuyla kullanım (yeniden oturum açılması gerekir):
+  sudo usermod -aG docker "$USER"
+
+Not: docker grubu kök yetkisine yakın güç verir. Alternatif olarak Docker'ın
+rootless modu kullanılabilir: https://docs.docker.com/engine/security/rootless/
+EOF
+}
+
+ensure_layout() {
+  mkdir -p -- "$CONFIG_ROOT" "$DATA_ROOT" "$STATE_ROOT" "$DEFAULT_OUTPUT_ROOT"
+  mkdir -p -- "${SUBFINDER_CONFIG%/*}" "${AMASS_CONFIG%/*}" \
+    "${NOTIFY_CONFIG%/*}" "${GITHUB_TOKENS%/*}"
+  chmod 700 -- "$CONFIG_ROOT" "$DATA_ROOT" "$STATE_ROOT" "$INTEGRATIONS_ROOT" \
+    "${SUBFINDER_CONFIG%/*}" "${AMASS_CONFIG%/*}" \
+    "${NOTIFY_CONFIG%/*}" "${GITHUB_TOKENS%/*}" 2>/dev/null || true
+
+  if [[ ! -e "$ENV_FILE" ]]; then
+    {
+      printf '%s\n' '# rftw runtime secrets — do not commit or share'
+      printf '%s\n' '# Manage with: rftw secrets set KEY'
+    } >"$ENV_FILE"
+  fi
+  chmod 600 -- "$ENV_FILE"
+}
+
+require_command() {
+  command -v "$1" >/dev/null 2>&1 || die "Gerekli komut bulunamadı: $1"
+}
+
+require_docker() {
+  if ! command -v docker >/dev/null 2>&1; then
+    warn "Docker komutu bulunamadı."
+    arch_docker_help
+    exit 1
+  fi
+  if ! docker info >/dev/null 2>&1; then
+    warn "Docker daemon'a erişilemiyor. Servis kapalı veya soket izni yok."
+    arch_docker_help
+    exit 1
+  fi
+}
+
+image_exists() {
+  docker image inspect "$DEFAULT_IMAGE" >/dev/null 2>&1
+}
+
+require_image() {
+  image_exists || die "Docker imajı bulunamadı: $DEFAULT_IMAGE. Önce 'rftw setup' çalıştırın."
+}
+
+absolute_existing_file() {
+  local path=$1
+  [[ -f "$path" ]] || die "Dosya bulunamadı: $path"
+  realpath -- "$path"
+}
+
+absolute_existing_path() {
+  local path=$1
+  [[ -e "$path" ]] || die "Yol bulunamadı: $path"
+  realpath -- "$path"
+}
+
+absolute_output_dir() {
+  local path=$1
+  mkdir -p -- "$path"
+  realpath -- "$path"
+}
+
+validate_bind_path() {
+  local path=$1
+  [[ "$path" != *:* ]] || die "Docker volume yolu ':' içeremez: $path"
+  [[ "$path" != *$'\n'* ]] || die "Docker volume yolu yeni satır içeremez."
+}
+
+validate_target() {
+  local target=$1
+  [[ -n "$target" ]] || die "Hedef boş olamaz."
+  [[ ${#target} -le 512 ]] || die "Hedef çok uzun."
+  [[ "$target" != -* ]] || die "Hedef '-' ile başlayamaz."
+  [[ "$target" =~ ^[A-Za-z0-9._:/-]+$ ]] || \
+    die "Hedefte izin verilmeyen karakter var: $target"
+}
+
+validate_positive_integer() {
+  local value=$1 label=$2
+  [[ "$value" =~ ^[0-9]+$ ]] || die "$label sıfır veya pozitif tam sayı olmalıdır."
+}
+
+validate_container_name() {
+  local name=$1
+  [[ "$name" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]+$ ]] || \
+    die "Geçersiz konteynır adı: $name"
+}
+
+slugify() {
+  local value=$1
+  value=${value,,}
+  value=${value//[^a-z0-9_.-]/-}
+  value=${value#-}
+  value=${value%-}
+  printf '%s' "${value:-scan}"
+}
+
+generated_container_name() {
+  local hint=$1 slug random_suffix
+  slug=$(slugify "$hint")
+  printf -v random_suffix '%04x' "$((RANDOM & 65535))"
+  printf 'rftw-%s-%s-%s' "${slug:0:32}" "$(date +%Y%m%d-%H%M%S)" "$random_suffix"
+}
+
+download_main_config() {
+  local force=${1:-false} backup="" temp
+  require_command curl
+  ensure_layout
+
+  if [[ -e "$MAIN_CONFIG" && "$force" != true ]]; then
+    info "Ana config zaten var: $MAIN_CONFIG"
+    return 0
+  fi
+
+  if [[ -e "$MAIN_CONFIG" && "$force" == true ]]; then
+    backup="${MAIN_CONFIG}.bak.$(date +%Y%m%d-%H%M%S)"
+    cp -p -- "$MAIN_CONFIG" "$backup"
+    info "Önceki config yedeklendi: $backup"
+  fi
+
+  temp=$(mktemp "${CONFIG_ROOT}/.reconftw.cfg.XXXXXX")
+  if ! curl --fail --silent --show-error --location \
+    --connect-timeout 15 --max-time 120 "$CONFIG_URL" -o "$temp"; then
+    rm -f -- "$temp"
+    die "Resmî reconftw.cfg indirilemedi. Ağ bağlantısını denetleyin."
+  fi
+
+  [[ -s "$temp" ]] || {
+    rm -f -- "$temp"
+    die "İndirilen config boş."
+  }
+  install -m 600 -- "$temp" "$MAIN_CONFIG"
+  rm -f -- "$temp"
+  ok "Güncel ana config kaydedildi: $MAIN_CONFIG"
+}
+
+cmd_setup() {
+  local force=false pull=true config=true
+  while (($#)); do
+    case "$1" in
+      --force) force=true ;;
+      --no-pull) pull=false ;;
+      --no-config) config=false ;;
+      -h | --help)
+        cat <<'EOF'
+Kullanım: rftw setup [--force] [--no-pull] [--no-config]
+  --force       Mevcut config'i zaman damgalı yedekleyip yeniden indirir.
+  --no-pull     Docker imajını çekmez.
+  --no-config   reconftw.cfg indirmez.
+EOF
+        return 0
+        ;;
+      *) die "setup için bilinmeyen seçenek: $1" ;;
+    esac
+    shift
+  done
+
+  print_banner
+  ensure_layout
+  ok "rftw dizinleri hazır."
+  require_docker
+
+  if [[ "$pull" == true ]]; then
+    info "Docker imajı çekiliyor: $DEFAULT_IMAGE"
+    docker pull "$DEFAULT_IMAGE"
+    ok "Docker imajı hazır."
+  fi
+
+  if [[ "$config" == true ]]; then
+    download_main_config "$force"
+  fi
+
+  heading "Hazır"
+  printf '  Config:       %s\n' "$MAIN_CONFIG"
+  printf '  Sırlar:       %s\n' "$ENV_FILE"
+  printf '  Entegrasyon:  %s\n' "$INTEGRATIONS_ROOT"
+  printf '  Sonuçlar:     %s\n' "$DEFAULT_OUTPUT_ROOT"
+  printf '\nSonraki adım: %srftw doctor%s\n' "$C_BOLD" "$C_RESET"
+}
+
+cmd_pull() {
+  (($# == 0)) || die "Kullanım: rftw pull"
+  require_docker
+  docker pull "$DEFAULT_IMAGE"
+  ok "İmaj güncellendi: $DEFAULT_IMAGE"
+  warn "Yerel reconftw.cfg otomatik değiştirilmedi. Güncellemek için: rftw config download --force"
+}
+
+cmd_doctor() {
+  local deep=false failures=0 warnings=0 mode
+  while (($#)); do
+    case "$1" in
+      --deep) deep=true ;;
+      -h | --help)
+        printf 'Kullanım: rftw doctor [--deep]\n  --deep  İmaj içindeki --health-check komutunu da çalıştırır.\n'
+        return 0
+        ;;
+      *) die "doctor için bilinmeyen seçenek: $1" ;;
+    esac
+    shift
+  done
+
+  print_banner
+  ensure_layout
+
+  if command -v docker >/dev/null 2>&1; then
+    ok "docker komutu: $(command -v docker)"
+  else
+    warn "docker komutu bulunamadı"
+    ((failures += 1))
+  fi
+
+  if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
+    ok "Docker daemon erişilebilir"
+    mode=$(docker info --format '{{json .SecurityOptions}}' 2>/dev/null || true)
+    if [[ "$mode" == *rootless* ]]; then
+      ok "Docker rootless modu algılandı"
+    else
+      warn "Rootless Docker algılanmadı; bind-mount çıktıları root sahibi olabilir"
+      ((warnings += 1))
+    fi
+  else
+    warn "Docker daemon erişilemiyor"
+    ((failures += 1))
+  fi
+
+  if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1 && image_exists; then
+    ok "İmaj mevcut: $DEFAULT_IMAGE"
+  else
+    warn "İmaj bulunamadı: $DEFAULT_IMAGE"
+    ((failures += 1))
+  fi
+
+  if [[ -s "$MAIN_CONFIG" ]]; then
+    ok "Ana config mevcut"
+  else
+    warn "Ana config yok; imajın varsayılanı kullanılacak"
+    ((warnings += 1))
+  fi
+
+  if [[ -f "$ENV_FILE" ]]; then
+    mode=$(stat -c '%a' "$ENV_FILE" 2>/dev/null || true)
+    if [[ "$mode" == 600 ]]; then
+      ok "Sır dosyası izinleri 600"
+    else
+      warn "Sır dosyası izinleri $mode; 600 olarak düzeltiliyor"
+      chmod 600 -- "$ENV_FILE"
+      ((warnings += 1))
+    fi
+  fi
+
+  if [[ -w "$DEFAULT_OUTPUT_ROOT" ]]; then
+    ok "Sonuç dizini yazılabilir: $DEFAULT_OUTPUT_ROOT"
+  else
+    warn "Sonuç dizini yazılamıyor: $DEFAULT_OUTPUT_ROOT"
+    ((failures += 1))
+  fi
+
+  local available_kb
+  available_kb=$(df -Pk "$DEFAULT_OUTPUT_ROOT" | awk 'NR==2 {print $4}')
+  if [[ "$available_kb" =~ ^[0-9]+$ && "$available_kb" -ge 20971520 ]]; then
+    ok "Boş disk alanı: yaklaşık $((available_kb / 1024 / 1024)) GiB"
+  else
+    warn "20 GiB'den az boş alan var; büyük taramalar diski doldurabilir"
+    ((warnings += 1))
+  fi
+
+  if [[ "$deep" == true && "$failures" -eq 0 ]]; then
+    heading "Konteynır sağlık denetimi"
+    cmd_health
+  fi
+
+  heading "Özet"
+  printf '  Hata: %s | Uyarı: %s\n' "$failures" "$warnings"
+  ((failures == 0)) || exit 1
+}
+
+integration_path() {
+  case "$1" in
+    subfinder) printf '%s' "$SUBFINDER_CONFIG" ;;
+    amass) printf '%s' "$AMASS_CONFIG" ;;
+    notify) printf '%s' "$NOTIFY_CONFIG" ;;
+    github) printf '%s' "$GITHUB_TOKENS" ;;
+    gitlab) printf '%s' "$GITLAB_TOKENS" ;;
+    *) return 1 ;;
+  esac
+}
+
+integration_description() {
+  case "$1" in
+    subfinder) printf 'Subfinder API sağlayıcıları (YAML)' ;;
+    amass) printf 'Amass veri kaynağı ayarları (INI)' ;;
+    notify) printf 'Slack/Discord/Telegram Notify ayarı (YAML)' ;;
+    github) printf 'GitHub tokenları; satır başına bir token' ;;
+    gitlab) printf 'GitLab tokenları; satır başına bir token' ;;
+  esac
+}
+
+open_editor() {
+  local path=$1 editor
+  editor=${VISUAL:-${EDITOR:-nano}}
+  command -v "$editor" >/dev/null 2>&1 || \
+    die "Editör bulunamadı: $editor. EDITOR veya VISUAL değişkenini ayarlayın."
+  "$editor" "$path"
+}
+
+cmd_integrations() {
+  local action=${1:-list} name path source force=false
+  (($# > 0)) && shift || true
+  ensure_layout
+
+  case "$action" in
+    list)
+      heading "Entegrasyon dosyaları"
+      for name in subfinder amass notify github gitlab; do
+        path=$(integration_path "$name")
+        if [[ -s "$path" ]]; then
+          printf '  %s%-10s%s  %sAYARLI%s   %s\n' "$C_BOLD" "$name" "$C_RESET" \
+            "$C_GREEN" "$C_RESET" "$(integration_description "$name")"
+        else
+          printf '  %s%-10s%s  %sboş%s      %s\n' "$C_BOLD" "$name" "$C_RESET" \
+            "$C_DIM" "$C_RESET" "$(integration_description "$name")"
+        fi
+        printf '              %s\n' "$path"
+      done
+      ;;
+    path)
+      name=${1:-}
+      [[ -n "$name" ]] || die "Kullanım: rftw integrations path AD"
+      integration_path "$name" || die "Bilinmeyen entegrasyon: $name"
+      printf '\n'
+      ;;
+    edit)
+      name=${1:-}
+      [[ -n "$name" ]] || die "Kullanım: rftw integrations edit AD"
+      path=$(integration_path "$name") || die "Bilinmeyen entegrasyon: $name"
+      mkdir -p -- "${path%/*}"
+      touch -- "$path"
+      chmod 600 -- "$path"
+      open_editor "$path"
+      chmod 600 -- "$path"
+      ok "$name entegrasyonu kaydedildi."
+      ;;
+    import)
+      name=${1:-}
+      source=${2:-}
+      [[ -n "$name" && -n "$source" ]] || \
+        die "Kullanım: rftw integrations import AD DOSYA [--force]"
+      shift 2
+      if [[ ${1:-} == --force ]]; then
+        force=true
+        shift
+      fi
+      (($# == 0)) || die "integrations import için fazla argüman."
+      path=$(integration_path "$name") || die "Bilinmeyen entegrasyon: $name"
+      source=$(absolute_existing_file "$source")
+      [[ ! -e "$path" || "$force" == true ]] || \
+        die "Hedef dosya zaten var. Üzerine yazmak için --force kullanın: $path"
+      install -Dm600 -- "$source" "$path"
+      ok "$name entegrasyonu içe aktarıldı."
+      ;;
+    help | -h | --help)
+      cat <<'EOF'
+Kullanım:
+  rftw integrations list
+  rftw integrations path <subfinder|amass|notify|github|gitlab>
+  rftw integrations edit <ad>
+  rftw integrations import <ad> <dosya> [--force]
+
+Subfinder örneği (provider-config.yaml):
+  shodan:
+    - SHODAN_API_KEY
+  securitytrails:
+    - SECURITYTRAILS_API_KEY
+  censys:
+    - API_ID:API_SECRET
+
+Birden fazla anahtar aynı sağlayıcının altında ayrı liste öğeleri olabilir.
+Gerçek anahtarları yardım çıktısına veya komut satırına yazmayın.
+EOF
+      ;;
+    *) die "Bilinmeyen integrations işlemi: $action" ;;
+  esac
+}
+
+secret_key_allowed() {
+  case "$1" in
+    SHODAN_API_KEY | WHOISXML_API | PDCP_API_KEY | XSS_SERVER | COLLAB_SERVER | slack_channel | slack_auth)
+      return 0
+      ;;
+    *) return 1 ;;
+  esac
+}
+
+write_secret_key() {
+  local key=$1 value=$2 temp line found=false
+  [[ "$value" != *$'\n'* && "$value" != *$'\r'* ]] || \
+    die "Sır değeri yeni satır içeremez."
+  temp=$(mktemp "${CONFIG_ROOT}/.secrets.env.XXXXXX")
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    if [[ "$line" == "$key="* ]]; then
+      if [[ "$found" == false ]]; then
+        printf '%s=%s\n' "$key" "$value" >>"$temp"
+        found=true
+      fi
+    else
+      printf '%s\n' "$line" >>"$temp"
+    fi
+  done <"$ENV_FILE"
+  if [[ "$found" == false ]]; then
+    printf '%s=%s\n' "$key" "$value" >>"$temp"
+  fi
+  chmod 600 -- "$temp"
+  mv -f -- "$temp" "$ENV_FILE"
+}
+
+remove_secret_key() {
+  local key=$1 temp line
+  temp=$(mktemp "${CONFIG_ROOT}/.secrets.env.XXXXXX")
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    [[ "$line" == "$key="* ]] || printf '%s\n' "$line" >>"$temp"
+  done <"$ENV_FILE"
+  chmod 600 -- "$temp"
+  mv -f -- "$temp" "$ENV_FILE"
+}
+
+cmd_secrets() {
+  local action=${1:-list} key value line status input_mode=prompt
+  (($# > 0)) && shift || true
+  ensure_layout
+
+  case "$action" in
+    set)
+      key=${1:-}
+      [[ -n "$key" ]] || die "Kullanım: rftw secrets set ANAHTAR [--stdin]"
+      shift
+      secret_key_allowed "$key" || die "Desteklenmeyen sır adı: $key"
+      if [[ ${1:-} == --stdin ]]; then
+        input_mode=stdin
+        shift
+      fi
+      (($# == 0)) || die "secrets set için fazla argüman."
+      if [[ "$input_mode" == stdin ]]; then
+        IFS= read -r value || true
+      else
+        [[ -t 0 ]] || die "Etkileşimli terminal yok. Değeri stdin'den okumak için --stdin kullanın."
+        printf '%s için değer (gizli giriş): ' "$key" >&2
+        IFS= read -r -s value
+        printf '\n' >&2
+      fi
+      [[ -n "$value" ]] || die "Boş değer kaydedilmedi."
+      write_secret_key "$key" "$value"
+      unset value
+      ok "$key kaydedildi; değer ekrana yazdırılmadı."
+      ;;
+    unset)
+      key=${1:-}
+      [[ -n "$key" ]] || die "Kullanım: rftw secrets unset ANAHTAR"
+      (($# == 1)) || die "secrets unset için fazla argüman."
+      secret_key_allowed "$key" || die "Desteklenmeyen sır adı: $key"
+      remove_secret_key "$key"
+      ok "$key kaldırıldı."
+      ;;
+    list)
+      heading "Runtime sırları (değerler maskeli)"
+      for key in SHODAN_API_KEY WHOISXML_API PDCP_API_KEY XSS_SERVER COLLAB_SERVER slack_channel slack_auth; do
+        if grep -q "^${key}=." "$ENV_FILE"; then
+          status="${C_GREEN}AYARLI${C_RESET}"
+        else
+          status="${C_DIM}boş${C_RESET}"
+        fi
+        printf '  %-20s %b\n' "$key" "$status"
+      done
+      printf '\nDosya: %s (chmod %s)\n' "$ENV_FILE" "$(stat -c '%a' "$ENV_FILE")"
+      ;;
+    validate)
+      local invalid=0
+      while IFS= read -r line || [[ -n "$line" ]]; do
+        [[ -z "$line" || "$line" == \#* ]] && continue
+        if [[ ! "$line" =~ ^[A-Za-z_][A-Za-z0-9_]*=.*$ ]]; then
+          warn "Geçersiz env satırı bulundu (değer gösterilmedi)."
+          ((invalid += 1))
+        fi
+      done <"$ENV_FILE"
+      ((invalid == 0)) || die "$invalid geçersiz satır var."
+      ok "Sır dosyası biçimi geçerli."
+      ;;
+    edit)
+      warn "Editör açılacak; dosyaya KEY=VALUE biçiminde ve 'export' olmadan yazın."
+      open_editor "$ENV_FILE"
+      chmod 600 -- "$ENV_FILE"
+      cmd_secrets validate
+      ;;
+    path)
+      printf '%s\n' "$ENV_FILE"
+      ;;
+    help | -h | --help)
+      cat <<'EOF'
+Kullanım:
+  rftw secrets list
+  rftw secrets set <ANAHTAR>
+  printf '%s\n' "$SECRET" | rftw secrets set <ANAHTAR> --stdin
+  rftw secrets unset <ANAHTAR>
+  rftw secrets validate
+  rftw secrets edit
+  rftw secrets path
+
+Desteklenen adlar:
+  SHODAN_API_KEY   Pasif Shodan verisi/port bilgisi
+  WHOISXML_API     WhoisXML alan adı ve IP sorguları
+  PDCP_API_KEY     ProjectDiscovery Cloud; asnmap/ASN keşfi
+  XSS_SERVER       Blind XSS geri çağrı sunucusu
+  COLLAB_SERVER    SSRF/OOB işbirliği sunucusu
+  slack_channel    Slack kanal kimliği
+  slack_auth       Slack bot/kimlik doğrulama tokenı
+
+Değer doğrudan komut argümanı olarak alınmaz; böylece shell geçmişine yazılmaz.
+EOF
+      ;;
+    *) die "Bilinmeyen secrets işlemi: $action" ;;
+  esac
+}
+
+cmd_config() {
+  local action=${1:-path} force=false
+  (($# > 0)) && shift || true
+  ensure_layout
+  case "$action" in
+    path) printf '%s\n' "$MAIN_CONFIG" ;;
+    show)
+      [[ -f "$MAIN_CONFIG" ]] || die "Ana config yok. İndirmek için: rftw config download"
+      command -v less >/dev/null 2>&1 && [[ -t 1 ]] && less "$MAIN_CONFIG" || sed -n '1,520p' "$MAIN_CONFIG"
+      ;;
+    edit)
+      [[ -f "$MAIN_CONFIG" ]] || download_main_config false
+      open_editor "$MAIN_CONFIG"
+      chmod 600 -- "$MAIN_CONFIG"
+      ;;
+    download)
+      if [[ ${1:-} == --force ]]; then
+        force=true
+        shift
+      fi
+      (($# == 0)) || die "config download için fazla argüman."
+      download_main_config "$force"
+      ;;
+    profiles)
+      cat <<'EOF'
+default  ~/.config/rftw/reconftw.cfg — tüm yerel ayarlar
+quick    İmaj içi profil — daha kısa ve hafif çalışma
+full     İmaj içi profil — geniş ve kapsamlı çalışma
+stealth  İmaj içi profil — düşük hız/gürültü yaklaşımı
+
+Kullanım: rftw scan -d example.com --mode recon --profile quick --ack-scope
+EOF
+      ;;
+    help | -h | --help)
+      cat <<'EOF'
+Kullanım:
+  rftw config path
+  rftw config show
+  rftw config edit
+  rftw config download [--force]
+  rftw config profiles
+
+--force mevcut dosyayı .bak.TARIH adıyla yedekledikten sonra yenisini indirir.
+EOF
+      ;;
+    *) die "Bilinmeyen config işlemi: $action" ;;
+  esac
+}
+
+functions_list() {
+  cat <<'EOF'
+OSINT
+  google_dorks            Arama motoru dorkları
+  github_dorks            GitHub kod/dork aramaları
+  github_repos            İlişkili depolar
+  github_leaks            Depolarda sızıntı izleri
+  github_actions_audit    GitHub Actions yapılandırma denetimi
+  metadata                Açık belgelerden meta veri
+  apileaks                API anahtarı/sızıntı izleri
+  emails                  E-posta keşfi
+  domain_info             WHOIS/DNS alan bilgisi
+  third_party_misconfigs  Üçüncü taraf yanlış yapılandırmaları
+  spoof                   E-posta spoofing kontrolleri
+  mail_hygiene            SPF/DMARC ve posta hijyeni
+  cloud_enum_scan         Bulut varlığı keşfi
+  ip_info                 IP/ASN/coğrafi bilgi
+
+ALT ALAN VE DNS
+  sub_passive             Pasif alt alan kaynakları
+  sub_crt                 Sertifika şeffaflık günlükleri
+  sub_brute               DNS wordlist bruteforce [AKTİF]
+  sub_permut              Alt alan permütasyonları [AKTİF]
+  sub_ia_permut           Akıllı permütasyon [AKTİF]
+  sub_regex_permut        Regex tabanlı permütasyon [AKTİF]
+  sub_recursive_passive   Yinelemeli pasif keşif
+  sub_recursive_brute     Yinelemeli DNS bruteforce [AKTİF]
+  sub_scraping            Web kaynaklarından alt alan toplama
+  sub_analytics           Analitik kimliklerinden ilişkilendirme
+  sub_noerror             DNS NOERROR tekniği [AKTİF]
+  sub_dns                 DNS çözümleme [AKTİF]
+  sub_tls                 TLS sertifikalarından keşif [AKTİF]
+  subtakeover             Alt alan ele geçirme denetimi [AKTİF]
+  zonetransfer            DNS zone transfer denemesi [AKTİF]
+  s3buckets               S3 bucket keşfi
+
+WEB
+  webprobe_simple         Basit HTTP/HTTPS erişilebilirlik kontrolü [AKTİF]
+  webprobe_full           Ayrıntılı HTTP probing [AKTİF]
+  favirecon_tech          Favicon/teknoloji tanıma [AKTİF]
+  screenshot              Ekran görüntüsü alma [AKTİF]
+  virtualhosts            Sanal host keşfi [AKTİF]
+  urlchecks               URL toplama ve kontrol [AKTİF]
+  url_gf                  URL'leri gf kalıplarıyla sınıflandırma
+  url_ext                 Dosya uzantısına göre URL sınıflandırma
+  jschecks                JavaScript analizi [AKTİF]
+  fuzz                    Dizin/içerik fuzzing [AKTİF]
+  cms_scanner             CMS tanıma/tarama [AKTİF]
+  wordlist_gen            Hedefe özgü wordlist üretimi
+  wordlist_gen_roboxtractor robots/sitemap tabanlı wordlist
+  password_dict           Parola sözlüğü üretimi
+  iishortname             IIS kısa ad denetimi [AKTİF]
+  graphql_scan            GraphQL introspection [AKTİF]
+  grpc_reflection         gRPC reflection kontrolü [AKTİF]
+  param_discovery         Parametre keşfi/fuzzing [AKTİF]
+  websocket_checks        WebSocket kontrolleri [AKTİF]
+  llm_probe               LLM uç noktası tanıma [AKTİF]
+
+ZAFİYET — --ack-intrusive ZORUNLU
+  nuclei_check            Nuclei şablon taraması
+  xss                     XSS payload kontrolleri
+  ssrf_checks             SSRF/OOB kontrolleri
+  crlf_checks             CRLF injection
+  lfi                     Local File Inclusion
+  ssti                    Server-Side Template Injection
+  sqli                    SQL injection
+  command_injection       Komut enjeksiyonu
+  smuggling               HTTP request smuggling
+  webcache                Web cache poisoning
+  4xxbypass               401/403 bypass denemeleri
+  fuzzparams              Parametre fuzzing
+  test_ssl                TLS/SSL testleri
+  spraying                Kimlik bilgisi spraying
+  brokenLinks             Kırık bağlantı/takeover kontrolü
+
+HOST
+  portscan                Port taraması [AKTİF]
+  service_fingerprint     Servis/sürüm tanıma [AKTİF]
+  cdnprovider             CDN sağlayıcı tespiti
+  waf_checks              WAF tespiti [AKTİF]
+  geo_info                IP coğrafi bilgisi
+
+Örnek:
+  rftw scan -d example.com --function screenshot --ack-scope
+  rftw scan -d lab.example --function xss --ack-scope --ack-intrusive
+
+Not: -c tek çalışmada yalnız bir işlev kabul eder. Bazı işlevler önceki taramayla
+oluşturulmuş hedef dizini/verileri gerektirir.
+EOF
+}
+
+cmd_functions() {
+  (($# == 0)) || die "Kullanım: rftw functions"
+  functions_list
+}
+
+custom_function_is_intrusive() {
+  case "$1" in
+    nuclei_check | xss | ssrf_checks | crlf_checks | lfi | ssti | sqli | command_injection | \
+      smuggling | webcache | 4xxbypass | fuzzparams | test_ssl | spraying | brokenLinks)
+      return 0
+      ;;
+    *) return 1 ;;
+  esac
+}
+
+custom_function_known() {
+  case "$1" in
+    google_dorks | github_dorks | github_repos | github_leaks | github_actions_audit | metadata | \
+      apileaks | emails | domain_info | third_party_misconfigs | spoof | mail_hygiene | \
+      cloud_enum_scan | ip_info | sub_passive | sub_crt | sub_brute | sub_permut | \
+      sub_ia_permut | sub_regex_permut | sub_recursive_passive | sub_recursive_brute | \
+      sub_scraping | sub_analytics | sub_noerror | sub_dns | sub_tls | subtakeover | \
+      zonetransfer | s3buckets | webprobe_simple | webprobe_full | favirecon_tech | \
+      screenshot | virtualhosts | urlchecks | url_gf | url_ext | jschecks | fuzz | cms_scanner | \
+      wordlist_gen | wordlist_gen_roboxtractor | password_dict | iishortname | graphql_scan | \
+      grpc_reflection | param_discovery | websocket_checks | llm_probe | nuclei_check | xss | \
+      ssrf_checks | crlf_checks | lfi | ssti | sqli | command_injection | smuggling | webcache | \
+      4xxbypass | fuzzparams | test_ssl | spraying | brokenLinks | portscan | service_fingerprint | \
+      cdnprovider | waf_checks | geo_info)
+      return 0
+      ;;
+    *) return 1 ;;
+  esac
+}
+
+declare -a RUN_ARGS=()
+
+add_volume() {
+  local source=$1 target=$2 mode=${3:-ro}
+  validate_bind_path "$source"
+  RUN_ARGS+=(--volume "${source}:${target}:${mode}")
+}
+
+append_standard_mounts() {
+  local output_root=$1
+  add_volume "$output_root" /reconftw/Recon rw
+  if [[ -s "$MAIN_CONFIG" ]]; then
+    add_volume "$MAIN_CONFIG" /reconftw/reconftw.cfg ro
+  fi
+  if [[ -s "$ENV_FILE" ]]; then
+    RUN_ARGS+=(--env-file "$ENV_FILE")
+  fi
+  [[ -s "$SUBFINDER_CONFIG" ]] && add_volume "$SUBFINDER_CONFIG" /root/.config/subfinder/provider-config.yaml ro
+  [[ -s "$AMASS_CONFIG" ]] && add_volume "$AMASS_CONFIG" /root/.config/amass/config.ini ro
+  [[ -s "$NOTIFY_CONFIG" ]] && add_volume "$NOTIFY_CONFIG" /root/.config/notify/provider-config.yaml ro
+  [[ -s "$GITHUB_TOKENS" ]] && add_volume "$GITHUB_TOKENS" /root/Tools/.github_tokens ro
+  [[ -s "$GITLAB_TOKENS" ]] && add_volume "$GITLAB_TOKENS" /root/Tools/.gitlab_tokens ro
+  return 0
+}
+
+build_run_args() {
+  local output_root=$1 container_name=$2 detach=$3 keep=$4 cpus=$5 memory=$6 network=$7
+  RUN_ARGS=(run --init --label "${MANAGED_LABEL}=true" \
+    --label "io.rftw.version=${RFTW_VERSION}" --security-opt no-new-privileges)
+
+  if [[ "$detach" == true ]]; then
+    RUN_ARGS+=(--detach)
+  elif [[ -t 0 && -t 1 ]]; then
+    RUN_ARGS+=(-it)
+  fi
+
+  if [[ "$detach" != true && "$keep" != true ]]; then
+    RUN_ARGS+=(--rm)
+  fi
+
+  [[ -n "$container_name" ]] && RUN_ARGS+=(--name "$container_name")
+  [[ -n "$cpus" ]] && RUN_ARGS+=(--cpus "$cpus")
+  [[ -n "$memory" ]] && RUN_ARGS+=(--memory "$memory")
+  RUN_ARGS+=(--network "$network")
+  append_standard_mounts "$output_root"
+}
+
+run_container() {
+  local detach=$1 output_root=$2 container_name=$3
+  shift 3
+  local -a recon_args=("$@")
+  local rc=0 result
+
+  info "İmaj: $DEFAULT_IMAGE"
+  info "Sonuç kökü: $output_root"
+  if [[ "$detach" == true ]]; then
+    result=$(docker "${RUN_ARGS[@]}" "$DEFAULT_IMAGE" "${recon_args[@]}") || rc=$?
+    ((rc == 0)) || return "$rc"
+    ok "Tarama arka planda başladı. Konteynır: $container_name"
+    printf '  Kimlik: %s\n' "$result"
+    printf '  Günlük: rftw logs -f %s\n' "$container_name"
+  else
+    docker "${RUN_ARGS[@]}" "$DEFAULT_IMAGE" "${recon_args[@]}" || rc=$?
+    if ((rc == 0)); then
+      ok "reconFTW işlemi tamamlandı."
+    else
+      warn "reconFTW $rc çıkış koduyla sonlandı."
+    fi
+  fi
+  return "$rc"
+}
+
+cmd_scan() {
+  local domain="" list_file="" in_scope="" out_scope="" project=""
+  local mode="recon" function_name="" profile="default" rate=""
+  local output_root="$DEFAULT_OUTPUT_ROOT" container_name="" detach=false keep=false
+  local cpus="" memory="" network="bridge" ack_scope=false ack_intrusive=false
+  local report_only=false dry_run=false monitor=false monitor_interval="" monitor_cycles=""
+  local intrusive=false active=true hint="scan" custom_profile="" mode_summary=""
+  local -a recon_args=() extra_args=() extra_mount_sources=() extra_mount_targets=()
+
+  ensure_layout
+  while (($#)); do
+    case "$1" in
+      -d | --domain)
+        (($# >= 2)) || die "$1 bir değer gerektirir."
+        domain=$2
+        shift 2
+        ;;
+      -l | --list)
+        (($# >= 2)) || die "$1 bir dosya gerektirir."
+        list_file=$2
+        shift 2
+        ;;
+      -i | --in-scope)
+        (($# >= 2)) || die "$1 bir dosya gerektirir."
+        in_scope=$2
+        shift 2
+        ;;
+      -x | --out-scope)
+        (($# >= 2)) || die "$1 bir dosya gerektirir."
+        out_scope=$2
+        shift 2
+        ;;
+      --project)
+        (($# >= 2)) || die "$1 bir ad gerektirir."
+        project=$2
+        shift 2
+        ;;
+      --mode)
+        (($# >= 2)) || die "$1 bir mod gerektirir."
+        mode=$2
+        shift 2
+        ;;
+      --function)
+        (($# >= 2)) || die "$1 bir işlev adı gerektirir."
+        function_name=$2
+        shift 2
+        ;;
+      --profile)
+        (($# >= 2)) || die "$1 bir profil gerektirir."
+        profile=$2
+        shift 2
+        ;;
+      -q | --rate)
+        (($# >= 2)) || die "$1 bir sayı gerektirir."
+        rate=$2
+        shift 2
+        ;;
+      -o | --output)
+        (($# >= 2)) || die "$1 bir dizin gerektirir."
+        output_root=$2
+        shift 2
+        ;;
+      --container-name)
+        (($# >= 2)) || die "$1 bir ad gerektirir."
+        container_name=$2
+        shift 2
+        ;;
+      --cpus)
+        (($# >= 2)) || die "$1 bir değer gerektirir."
+        cpus=$2
+        shift 2
+        ;;
+      --memory)
+        (($# >= 2)) || die "$1 bir değer gerektirir."
+        memory=$2
+        shift 2
+        ;;
+      --network)
+        (($# >= 2)) || die "$1 bir ağ gerektirir."
+        network=$2
+        shift 2
+        ;;
+      --bind-ro)
+        (($# >= 3)) || die "--bind-ro HOST CONTAINER gerektirir."
+        extra_mount_sources+=("$2")
+        extra_mount_targets+=("$3")
+        shift 3
+        ;;
+      --detach) detach=true; keep=true; shift ;;
+      --keep) keep=true; shift ;;
+      --ack-scope) ack_scope=true; shift ;;
+      --ack-intrusive) ack_intrusive=true; shift ;;
+      --deep | --adaptive-rate | --incremental | --quick-rescan | --force | --parallel | \
+        --no-parallel | --show-cache | --refresh-cache | --gen-resolvers | --quiet | \
+        --verbose | --no-color | --banner | --no-banner | --legal | --no-report)
+        recon_args+=("$1")
+        shift
+        ;;
+      --dry-run)
+        dry_run=true
+        recon_args+=(--dry-run)
+        shift
+        ;;
+      --monitor)
+        monitor=true
+        recon_args+=(--monitor)
+        shift
+        ;;
+      --monitor-interval)
+        (($# >= 2)) || die "$1 bir dakika gerektirir."
+        monitor_interval=$2
+        recon_args+=(--monitor-interval "$2")
+        shift 2
+        ;;
+      --monitor-cycles)
+        (($# >= 2)) || die "$1 bir sayı gerektirir."
+        monitor_cycles=$2
+        recon_args+=(--monitor-cycles "$2")
+        shift 2
+        ;;
+      --report-only)
+        report_only=true
+        recon_args+=(--report-only)
+        shift
+        ;;
+      --export | --log-format | --parallel-log)
+        (($# >= 2)) || die "$1 bir değer gerektirir."
+        recon_args+=("$1" "$2")
+        shift 2
+        ;;
+      --ai)
+        recon_args+=(-y)
+        shift
+        ;;
+      --vps)
+        recon_args+=(-v)
+        shift
+        ;;
+      -h | --help)
+        scan_usage
+        return 0
+        ;;
+      --)
+        shift
+        extra_args+=("$@")
+        break
+        ;;
+      *) die "scan için bilinmeyen seçenek: $1. İleri bayraklar için '--' kullanın." ;;
+    esac
+  done
+
+  [[ -z "$domain" || -z "$list_file" ]] || die "-d ve -l aynı anda kullanılamaz."
+  if [[ "$report_only" == true ]]; then
+    [[ -n "$domain" ]] || die "--report-only için -d HEDEF gerekir."
+    [[ -z "$list_file" && -z "$project" ]] || die "--report-only -l/--project desteklemez."
+  else
+    [[ -n "$domain" || -n "$list_file" ]] || die "-d HEDEF veya -l DOSYA zorunludur."
+  fi
+
+  if [[ -n "$domain" ]]; then
+    validate_target "$domain"
+    recon_args=(-d "$domain" "${recon_args[@]}")
+    hint=$domain
+  fi
+  if [[ -n "$list_file" ]]; then
+    list_file=$(absolute_existing_file "$list_file")
+    recon_args=(-l /reconftw/input/targets.txt "${recon_args[@]}")
+    hint=${project:-list}
+  fi
+  if [[ -n "$in_scope" ]]; then
+    in_scope=$(absolute_existing_file "$in_scope")
+    recon_args+=(-i /reconftw/input/in-scope.txt)
+  fi
+  if [[ -n "$out_scope" ]]; then
+    out_scope=$(absolute_existing_file "$out_scope")
+    recon_args+=(-x /reconftw/input/out-scope.txt)
+  fi
+  if [[ -n "$project" ]]; then
+    [[ -n "$list_file" ]] || die "--project yalnız -l ile kullanılabilir."
+    [[ "$project" =~ ^[A-Za-z0-9_.-]+$ ]] || die "Geçersiz proje adı: $project"
+    recon_args+=(-m "$project")
+  fi
+
+  if [[ "$report_only" != true ]]; then
+    if [[ -n "$function_name" ]]; then
+      custom_function_known "$function_name" || \
+        die "Bilinmeyen işlev: $function_name. Liste için: rftw functions"
+      recon_args+=(-c "$function_name")
+      custom_function_is_intrusive "$function_name" && intrusive=true
+    else
+      case "$mode" in
+        recon) recon_args+=(-r); active=true ;;
+        subdomains) recon_args+=(-s); active=true ;;
+        passive) recon_args+=(-p); active=false ;;
+        all) recon_args+=(-a); active=true; intrusive=true ;;
+        web)
+          [[ -n "$list_file" ]] || die "--mode web için URL listesi (-l) gerekir."
+          recon_args+=(-w)
+          active=true
+          ;;
+        osint) recon_args+=(-n); active=false ;;
+        zen) recon_args+=(-z); active=true ;;
+        *) die "Geçersiz mod: $mode" ;;
+      esac
+    fi
+  else
+    active=false
+  fi
+
+  case "$profile" in
+    default) ;;
+    quick | full | stealth)
+      recon_args+=(-f "/reconftw/config/reconftw_${profile}.cfg")
+      ;;
+    *)
+      custom_profile=$(absolute_existing_file "$profile")
+      recon_args+=(-f /reconftw/input/custom-profile.cfg)
+      ;;
+  esac
+
+  if [[ -n "$rate" ]]; then
+    validate_positive_integer "$rate" "Hız"
+    ((rate > 0)) || die "Hız 0'dan büyük olmalıdır."
+    recon_args+=(-q "$rate")
+  fi
+  [[ -z "$monitor_interval" ]] || validate_positive_integer "$monitor_interval" "İzleme aralığı"
+  [[ -z "$monitor_cycles" ]] || validate_positive_integer "$monitor_cycles" "İzleme döngüsü"
+  if [[ "$monitor" == true && -n "$list_file" && "$mode" != web ]]; then
+    die "--monitor, -l ile yalnız --mode web durumunda desteklenir."
+  fi
+
+  if [[ "$dry_run" != true && "$active" == true && "$ack_scope" != true ]]; then
+    die "Aktif mod için --ack-scope zorunludur. Bu bayrak yalnız açık izin ve doğru kapsam varsa kullanılmalıdır."
+  fi
+  if [[ "$dry_run" != true && "$intrusive" == true && "$ack_intrusive" != true ]]; then
+    die "Müdahaleci mod/işlev için --ack-intrusive ayrıca zorunludur."
+  fi
+
+  output_root=$(absolute_output_dir "$output_root")
+  validate_bind_path "$output_root"
+  if [[ -z "$container_name" ]]; then
+    container_name=$(generated_container_name "$hint")
+  else
+    validate_container_name "$container_name"
+  fi
+  [[ "$network" != host ]] || warn "Host ağı seçildi; konteynır host ağ ad alanını paylaşacak."
+
+  require_docker
+  require_image
+  build_run_args "$output_root" "$container_name" "$detach" "$keep" "$cpus" "$memory" "$network"
+  [[ -z "$list_file" ]] || add_volume "$list_file" /reconftw/input/targets.txt ro
+  [[ -z "$in_scope" ]] || add_volume "$in_scope" /reconftw/input/in-scope.txt ro
+  [[ -z "$out_scope" ]] || add_volume "$out_scope" /reconftw/input/out-scope.txt ro
+  [[ -z "$custom_profile" ]] || add_volume "$custom_profile" /reconftw/input/custom-profile.cfg ro
+
+  local index source target
+  for index in "${!extra_mount_sources[@]}"; do
+    source=$(absolute_existing_path "${extra_mount_sources[$index]}")
+    target=${extra_mount_targets[$index]}
+    [[ "$target" == /* ]] || die "Konteynır mount hedefi mutlak olmalıdır: $target"
+    add_volume "$source" "$target" ro
+  done
+
+  recon_args+=("${extra_args[@]}")
+  if [[ -n "$function_name" ]]; then
+    mode_summary="function:${function_name}"
+  elif [[ "$report_only" == true ]]; then
+    mode_summary="report-only"
+  else
+    mode_summary=$mode
+  fi
+  heading "Tarama özeti"
+  printf '  Hedef:     %s\n' "${domain:-$list_file}"
+  printf '  Mod:       %s\n' "$mode_summary"
+  printf '  Profil:    %s\n' "$profile"
+  printf '  Konteynır: %s\n' "$container_name"
+  run_container "$detach" "$output_root" "$container_name" "${recon_args[@]}"
+}
+
+raw_arg_present() {
+  local needle=$1
+  shift
+  local arg
+  for arg in "$@"; do
+    [[ "$arg" == "$needle" ]] && return 0
+  done
+  return 1
+}
+
+cmd_raw() {
+  local output_root="$DEFAULT_OUTPUT_ROOT" container_name="" detach=false keep=false
+  local cpus="" memory="" network="bridge" ack_scope=false ack_intrusive=false
+  local separator=false intrusive=false source target
+  local -a raw_args=() mount_sources=() mount_targets=()
+  ensure_layout
+
+  while (($#)); do
+    case "$1" in
+      --output | -o)
+        (($# >= 2)) || die "$1 bir dizin gerektirir."
+        output_root=$2; shift 2 ;;
+      --container-name)
+        (($# >= 2)) || die "$1 bir ad gerektirir."
+        container_name=$2; shift 2 ;;
+      --detach) detach=true; keep=true; shift ;;
+      --keep) keep=true; shift ;;
+      --cpus) (($# >= 2)) || die "$1 değer gerektirir."; cpus=$2; shift 2 ;;
+      --memory) (($# >= 2)) || die "$1 değer gerektirir."; memory=$2; shift 2 ;;
+      --network) (($# >= 2)) || die "$1 değer gerektirir."; network=$2; shift 2 ;;
+      --bind-ro)
+        (($# >= 3)) || die "--bind-ro HOST CONTAINER gerektirir."
+        mount_sources+=("$2"); mount_targets+=("$3"); shift 3 ;;
+      --ack-scope) ack_scope=true; shift ;;
+      --ack-intrusive) ack_intrusive=true; shift ;;
+      -h | --help)
+        cat <<'EOF'
+Kullanım:
+  rftw raw [wrapper seçenekleri] -- <reconFTW argümanları>
+
+Örnek:
+  rftw raw --ack-scope --bind-ro ./targets.txt /reconftw/input/targets.txt -- \
+    -l /reconftw/input/targets.txt -r
+
+Tüm wrapper seçenekleri için: rftw help
+EOF
+        return 0
+        ;;
+      --)
+        separator=true
+        shift
+        raw_args=("$@")
+        break
+        ;;
+      *) die "raw wrapper seçeneği bilinmiyor: $1. reconFTW argümanlarından önce '--' gerekir." ;;
+    esac
+  done
+
+  [[ "$separator" == true && ${#raw_args[@]} -gt 0 ]] || \
+    die "Kullanım: rftw raw [wrapper seçenekleri] -- <reconFTW argümanları>"
+
+  if ! raw_arg_present --help "${raw_args[@]}" && ! raw_arg_present -h "${raw_args[@]}" && \
+    ! raw_arg_present --health-check "${raw_args[@]}" && ! raw_arg_present --check-tools "${raw_args[@]}" && \
+    ! raw_arg_present --dry-run "${raw_args[@]}"; then
+    [[ "$ack_scope" == true ]] || die "raw tarama için --ack-scope zorunludur."
+  fi
+  if raw_arg_present -a "${raw_args[@]}" || raw_arg_present --all "${raw_args[@]}"; then
+    intrusive=true
+  fi
+  if [[ "$intrusive" == true && "$ack_intrusive" != true ]]; then
+    die "raw tam tarama için --ack-intrusive ayrıca zorunludur."
+  fi
+
+  output_root=$(absolute_output_dir "$output_root")
+  [[ -n "$container_name" ]] || container_name=$(generated_container_name raw)
+  validate_container_name "$container_name"
+  require_docker
+  require_image
+  build_run_args "$output_root" "$container_name" "$detach" "$keep" "$cpus" "$memory" "$network"
+
+  local index
+  for index in "${!mount_sources[@]}"; do
+    source=$(absolute_existing_path "${mount_sources[$index]}")
+    target=${mount_targets[$index]}
+    [[ "$target" == /* ]] || die "Konteynır mount hedefi mutlak olmalıdır: $target"
+    add_volume "$source" "$target" ro
+  done
+  run_container "$detach" "$output_root" "$container_name" "${raw_args[@]}"
+}
+
+simple_container_command() {
+  local recon_command=$1
+  ensure_layout
+  require_docker
+  require_image
+  local output_root
+  output_root=$(absolute_output_dir "$DEFAULT_OUTPUT_ROOT")
+  build_run_args "$output_root" "" false false "" "" bridge
+  docker "${RUN_ARGS[@]}" "$DEFAULT_IMAGE" "$recon_command"
+}
+
+cmd_health() {
+  (($# == 0)) || die "Kullanım: rftw health"
+  simple_container_command --health-check
+}
+
+cmd_check_tools() {
+  (($# == 0)) || die "Kullanım: rftw check-tools"
+  simple_container_command --check-tools
+}
+
+cmd_shell() {
+  (($# == 0)) || die "Kullanım: rftw shell"
+  ensure_layout
+  require_docker
+  require_image
+  local output_root
+  output_root=$(absolute_output_dir "$DEFAULT_OUTPUT_ROOT")
+  build_run_args "$output_root" "" false false "" "" bridge
+  docker "${RUN_ARGS[@]}" --entrypoint /bin/bash "$DEFAULT_IMAGE"
+}
+
+ensure_managed_container() {
+  local name=$1 value
+  value=$(docker inspect --format "{{ index .Config.Labels \"${MANAGED_LABEL}\" }}" "$name" 2>/dev/null) || \
+    die "Konteynır bulunamadı: $name"
+  [[ "$value" == true ]] || die "Bu konteynır rftw tarafından yönetilmiyor: $name"
+}
+
+cmd_jobs() {
+  (($# == 0)) || die "Kullanım: rftw jobs"
+  require_docker
+  docker ps -a --filter "label=${MANAGED_LABEL}=true" \
+    --format 'table {{.Names}}\t{{.Status}}\t{{.Image}}\t{{.CreatedAt}}'
+}
+
+cmd_logs() {
+  local follow=false name=""
+  while (($#)); do
+    case "$1" in
+      -f | --follow) follow=true ;;
+      -h | --help)
+        printf 'Kullanım: rftw logs [-f] KONTEYNIR\n'
+        return 0
+        ;;
+      *)
+        [[ -z "$name" ]] || die "Birden fazla konteynır adı verildi."
+        name=$1
+        ;;
+    esac
+    shift
+  done
+  [[ -n "$name" ]] || die "Kullanım: rftw logs [-f] KONTEYNIR"
+  require_docker
+  ensure_managed_container "$name"
+  if [[ "$follow" == true ]]; then
+    docker logs --follow --timestamps "$name"
+  else
+    docker logs --timestamps "$name"
+  fi
+}
+
+cmd_stop() {
+  local name=${1:-}
+  (($# == 1)) || die "Kullanım: rftw stop KONTEYNIR"
+  require_docker
+  ensure_managed_container "$name"
+  docker stop --time 30 "$name"
+}
+
+cmd_remove() {
+  local name=${1:-}
+  (($# == 1)) || die "Kullanım: rftw remove KONTEYNIR"
+  require_docker
+  ensure_managed_container "$name"
+  if [[ $(docker inspect --format '{{.State.Running}}' "$name") == true ]]; then
+    die "Konteynır çalışıyor. Önce 'rftw stop $name' kullanın."
+  fi
+  docker rm "$name"
+  ok "Konteynır kaldırıldı; bind-mount sonuçları silinmedi: $name"
+}
+
+cmd_results() {
+  local target=${1:-}
+  (($# <= 1)) || die "Kullanım: rftw results [HEDEF]"
+  ensure_layout
+  if [[ -n "$target" ]]; then
+    validate_target "$target"
+    local path="${DEFAULT_OUTPUT_ROOT}/${target}"
+    [[ -d "$path" ]] || die "Hedef sonuç dizini bulunamadı: $path"
+    printf '%s\n' "$path"
+    if [[ -f "$path/report/index.html" ]]; then
+      printf 'HTML rapor: %s\n' "$path/report/index.html"
+    fi
+  else
+    heading "Sonuç dizinleri"
+    find "$DEFAULT_OUTPUT_ROOT" -mindepth 1 -maxdepth 1 -type d -printf '%TY-%Tm-%Td %TH:%TM  %f\n' \
+      | sort -r || true
+    printf '\nKök: %s\n' "$DEFAULT_OUTPUT_ROOT"
+  fi
+}
+
+cmd_self_install() {
+  (($# == 0)) || die "Kullanım: rftw self-install"
+  local source target
+  source=$(realpath -- "$0")
+  target="${USER_HOME}/.local/bin/rftw"
+  if [[ "$source" == "$target" ]]; then
+    ok "rftw zaten kurulu: $target"
+    return 0
+  fi
+  install -Dm755 -- "$source" "$target"
+  ok "Kuruldu: $target"
+  case ":${PATH}:" in
+    *":${USER_HOME}/.local/bin:"*) ;;
+    *) warn "~/.local/bin PATH içinde değil. Shell profilinize ekleyin." ;;
+  esac
+}
+
+cmd_version() {
+  (($# == 0)) || die "Kullanım: rftw version"
+  printf 'rftw %s\n' "$RFTW_VERSION"
+  printf 'image %s\n' "$DEFAULT_IMAGE"
+  if command -v docker >/dev/null 2>&1 && docker image inspect "$DEFAULT_IMAGE" >/dev/null 2>&1; then
+    docker image inspect "$DEFAULT_IMAGE" \
+      --format 'image-id {{.Id}}\ncreated  {{.Created}}' 2>/dev/null || true
+  fi
+}
+
+main() {
+  local command=${1:-help}
+  (($# > 0)) && shift || true
+  case "$command" in
+    setup) cmd_setup "$@" ;;
+    scan) cmd_scan "$@" ;;
+    raw) cmd_raw "$@" ;;
+    doctor) cmd_doctor "$@" ;;
+    health) cmd_health "$@" ;;
+    check-tools) cmd_check_tools "$@" ;;
+    pull | update) cmd_pull "$@" ;;
+    config) cmd_config "$@" ;;
+    secrets) cmd_secrets "$@" ;;
+    integrations) cmd_integrations "$@" ;;
+    functions) cmd_functions "$@" ;;
+    jobs | ps) cmd_jobs "$@" ;;
+    logs) cmd_logs "$@" ;;
+    stop) cmd_stop "$@" ;;
+    remove | rm) cmd_remove "$@" ;;
+    results) cmd_results "$@" ;;
+    shell) cmd_shell "$@" ;;
+    self-install) cmd_self_install "$@" ;;
+    version | --version) cmd_version "$@" ;;
+    help | -h | --help) usage ;;
+    *)
+      warn "Bilinmeyen komut: $command"
+      printf "Yardım için: %s help\n" "$PROG" >&2
+      exit 1
+      ;;
+  esac
+}
+
+main "$@"
