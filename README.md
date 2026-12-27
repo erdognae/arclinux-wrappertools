@@ -1,4 +1,4 @@
-# Linux komut satırı araçları
+# Linux Wrapper Tools
 
 Günlük işleri tek komuta indiren yedi bağımsız Bash aracı. Belirli bir dağıtıma bağlı değildir: Fedora, Debian, Ubuntu, Arch, openSUSE ve benzeri sistemlerde çalışır. Her araç tek dosyadır; yalnızca istediğinizi kurabilirsiniz.
 
@@ -45,8 +45,8 @@ Tor Browser'ı kapatınca silinen bir konteynerde başlatır ve tarayıcınızda
 ## Kurulum
 
 ```bash
-git clone https://github.com/erdognae/arclinux-wrappertools.git
-cd arclinux-wrappertools
+git clone https://github.com/erdognae/linux-wrappertools.git
+cd linux-wrappertools
 mkdir -p ~/.local/bin
 
 # İstediğiniz araçları seçin
