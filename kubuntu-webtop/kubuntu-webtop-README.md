@@ -7,7 +7,7 @@ bir Bash wrapper’ıdır. Betik yeni konteyner oluşturmaz.
 ## Gereksinimler
 
 - Bash
-- Docker
+- Docker ([kurulum](../README.md#docker-kurulumu))
 - Mevcut `ubuntu-kde` konteyneri
 - Tarayıcıyı otomatik açmak için `xdg-open`
 - Hazır olma kontrolü için isteğe bağlı `curl`
@@ -15,7 +15,7 @@ bir Bash wrapper’ıdır. Betik yeni konteyner oluşturmaz.
 ## Kurulum
 
 ```bash
-install -Dm755 kubuntu-webtop.sh ~/.local/bin/kubuntu-webtop
+install -Dm755 kubuntu-webtop ~/.local/bin/kubuntu-webtop
 ```
 
 Yardım metnini görüntülemek için:

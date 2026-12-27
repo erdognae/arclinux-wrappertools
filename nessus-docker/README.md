@@ -1,10 +1,10 @@
 # nessus-docker
 
-Tenable Nessus'u Arch Linux üzerinde Docker konteyneri olarak kuran, yöneten ve yedekleyen bir Bash betiği.
+Tenable Nessus'u Docker konteyneri olarak kuran, yöneten ve yedekleyen bir Bash betiği.
 
 ## Özellikler
 
-- Arch Linux'ta Docker kurulumu ve servis yönetimi
+- Docker'ı dağıtımın paket yöneticisiyle kurar, servisini yönetir
 - Nessus konteynerini kurar, başlatır, durdurur ve yeniden başlatır
 - Konteyner silinmeden önce dosya sistemi anlık görüntüsünü (snapshot) yedekler
 - Docker grubundan çıkarma seçeneğiyle parolasız erişimi sınırlayan "koruma modu"
@@ -16,8 +16,27 @@ Tenable Nessus'u Arch Linux üzerinde Docker konteyneri olarak kuran, yöneten v
 
 ## Gereksinimler
 
-- Arch Linux (otomatik Docker kurulumu `pacman` kullanır)
-- `docker`, `sudo`, `gzip`, `sha256sum`
+- `sudo`, `flock`, `gzip`, `sha256sum`
+- systemd veya OpenRC
+- Docker. Kurulu değilse `install` komutu kurar:
+
+| Paket yöneticisi | Kurulan paket |
+|------------------|---------------|
+| `apt` (Debian, Ubuntu) | `docker.io`, varsa `docker-cli` |
+| `dnf` (Fedora) | `moby-engine`, `docker-cli` |
+| `pacman` (Arch) | `docker` |
+| `zypper` (openSUSE) | `docker` |
+| `apk` (Alpine) | `docker` |
+
+RHEL, Rocky ve AlmaLinux depolarında Docker bulunmaz. Bu sistemlerde önce
+[Docker'ın kendi deposu](https://docs.docker.com/engine/install/) eklenmelidir.
+Podman'ın `docker` uyumluluk komutu desteklenmez.
+
+## Kurulum
+
+```bash
+install -Dm755 nessus-docker ~/.local/bin/nessus-docker
+```
 
 ## Kullanım
 
@@ -48,6 +67,9 @@ Tenable Nessus'u Arch Linux üzerinde Docker konteyneri olarak kuran, yöneten v
 | `help` | Yardım metnini gösterir |
 
 Komut verilmezse etkileşimli menü açılır.
+
+Değişiklik yapan komutlar aynı anda çalışmaz. `status`, `logs` ve `open` her
+zaman kullanılabilir.
 
 ### Örnekler
 

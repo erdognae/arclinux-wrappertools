@@ -122,7 +122,7 @@ resolve_docker() {
     fi
 
     if ((EUID == 0)); then
-        die "Docker servisine root olarak da erisilemiyor. 'systemctl status docker' ile servisi denetleyin."
+        die "Docker servisine root olarak da erisilemiyor. Servisi denetleyin (systemd: 'systemctl status docker')."
     fi
 
     if ! command -v sudo >/dev/null 2>&1; then
@@ -565,11 +565,13 @@ ONEMLI: Docker grubu, sistemde root duzeyine yakin yetki saglar.
 Yalnizca guvenilir kullanici ve konteynerlerle kullanilmalidir.
 EOF
 
+    local user_name
+    user_name=$(id -un)
     sudo groupadd --force docker
-    sudo usermod --append --groups docker "$USER"
+    sudo usermod --append --groups docker "$user_name"
 
-    ok "'$USER' kullanicisi docker grubuna eklendi."
-    warn "Yetkinin etkinlesmesi icin KDE oturumunu kapatip yeniden acin."
+    ok "'$user_name' kullanicisi docker grubuna eklendi."
+    warn "Yetkinin etkinlesmesi icin oturumu kapatip yeniden acin."
     info "Ardindan 'docker ps' ve 'kubuntu-webtop status' komutlarini deneyin."
 }
 

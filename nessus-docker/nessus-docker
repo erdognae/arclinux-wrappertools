@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 
 set -Eeuo pipefail
+umask 077
 
 # Nessus Docker yoneticisi
-# - Arch Linux'ta Docker'i kurar ve servisini yonetir.
+# - Docker'i dagitimin paket yoneticisiyle (apt, dnf, pacman, zypper, apk) kurar
+#   ve servisini yonetir.
 # - Nessus konteynerini kurar, baslatir, durdurur ve izler.
 # - Konteyneri silmeden once dosya sistemi anlik goruntusunu yedekler.
 # - Docker grubundan cikarma secenegiyle parolasiz dogrudan erisimi sinirlar.
@@ -26,7 +28,7 @@ if [[ -n "${SUDO_USER:-}" ]]; then
     exit 1
 fi
 
-CALLING_USER="${USER:-$(id -un)}"
+CALLING_USER="$(id -un)"
 
 CALLING_HOME="$(getent passwd "${CALLING_USER}" 2>/dev/null | cut -d: -f6 || true)"
 if [[ -z "${CALLING_HOME}" ]]; then
@@ -66,8 +68,46 @@ as_root() {
 prepare_state() {
     mkdir -p "${BACKUP_DIR}"
     chmod 700 "${STATE_DIR}" "${BACKUP_DIR}"
+}
+
+# Yalnizca degisiklik yapan islemler kilit alir; 'logs' acikken 'status' veya
+# 'stop' calisabilir.
+with_lock() {
     exec 9>"${LOCK_FILE}"
     flock -n 9 || die "Baska bir ${SCRIPT_NAME} islemi halen calisiyor."
+    "$@"
+    exec 9>&-
+}
+
+# Docker servisini baslatir, durdurur, etkinlestirir veya devre disi birakir.
+docker_service() {
+    local action="$1"
+
+    if [[ -d /run/systemd/system ]]; then
+        case "${action}" in
+            start)   as_root systemctl start docker.service ;;
+            enable)  as_root systemctl enable --now docker.service ;;
+            stop)
+                # Once soket: acik kalirsa ilk docker komutu servisi yeniden baslatir.
+                as_root systemctl stop docker.socket 2>/dev/null || true
+                as_root systemctl stop docker.service
+                ;;
+            disable)
+                as_root systemctl disable --now docker.socket 2>/dev/null || true
+                as_root systemctl disable --now docker.service 2>/dev/null || true
+                ;;
+        esac
+    elif command -v rc-service >/dev/null 2>&1; then
+        case "${action}" in
+            start)   as_root rc-service docker start ;;
+            enable)  as_root rc-update add docker default; as_root rc-service docker start ;;
+            stop)    as_root rc-service docker stop ;;
+            disable) as_root rc-service docker stop || true
+                     as_root rc-update del docker default || true ;;
+        esac
+    else
+        die "systemd veya OpenRC bulunamadi; Docker servisini elle yonetin."
+    fi
 }
 
 docker_installed() {
@@ -125,9 +165,8 @@ confirm_phrase() {
 }
 
 wait_for_docker() {
-    local attempt
     select_docker_command
-    for attempt in {1..30}; do
+    for _ in {1..30}; do
         if "${DOCKER_CMD[@]}" info >/dev/null 2>&1; then
             return 0
         fi
@@ -136,17 +175,61 @@ wait_for_docker() {
     return 1
 }
 
+detect_package_manager() {
+    local pm
+    for pm in apt-get dnf pacman zypper apk; do
+        if command -v "${pm}" >/dev/null 2>&1; then
+            printf '%s\n' "${pm}"
+            return 0
+        fi
+    done
+    return 1
+}
+
+readonly DOCKER_DOCS="https://docs.docker.com/engine/install/"
+
+install_docker_packages() {
+    local pm
+    local -a packages
+
+    [[ ! -e /run/ostree-booted ]] || \
+        die "Degismez (ostree) sistemde Docker'i 'rpm-ostree install moby-engine docker-cli' ile kurup yeniden baslatin."
+    pm="$(detect_package_manager)" || \
+        die "Desteklenen paket yoneticisi bulunamadi. Docker'i elle kurun: ${DOCKER_DOCS}"
+
+    info "Docker paketi kuruluyor (${pm})..."
+    case "${pm}" in
+        apt-get)
+            as_root apt-get update
+            packages=(docker.io)
+            # Yeni Debian/Ubuntu surumlerinde istemci ayri pakettedir.
+            if apt-cache show docker-cli 2>/dev/null | grep '^Package: docker-cli$' >/dev/null; then
+                packages+=(docker-cli)
+            fi
+            as_root apt-get install "${packages[@]}"
+            ;;
+        dnf)
+            # RHEL ailesinin depolarinda Docker yoktur; 'docker' adi Podman'a gider.
+            dnf -q info moby-engine >/dev/null 2>&1 || \
+                die "Bu dagitimin depolarinda Docker yok. Docker'in kendi deposunu ekleyin: ${DOCKER_DOCS}"
+            as_root dnf install moby-engine docker-cli
+            ;;
+        pacman) as_root pacman -S --needed docker ;;
+        zypper) as_root zypper install docker ;;
+        apk)    as_root apk add docker ;;
+    esac
+}
+
 install_docker_engine() {
     if ! docker_installed; then
-        command -v pacman >/dev/null 2>&1 || \
-            die "Otomatik Docker kurulumu yalnizca Arch Linux/pacman icin destekleniyor."
-        info "Docker paketi kuruluyor..."
-        as_root pacman -S --needed docker
+        install_docker_packages
+    elif [[ "$(docker --version 2>/dev/null)" == *[Pp]odman* ]]; then
+        die "'docker' komutu Podman'a ait. Bu betik gercek Docker motoru gerektirir."
     else
         info "Docker zaten kurulu."
     fi
 
-    as_root systemctl enable --now docker.service
+    docker_service enable
     wait_for_docker || die "Docker servisi 30 saniye icinde hazir olmadi."
     success "Docker servisi etkin ve calisiyor."
 }
@@ -330,8 +413,12 @@ backup_container() {
 }
 
 latest_backup() {
-    find "${BACKUP_DIR}" -maxdepth 1 -type f -name 'nessus-snapshot_*.tar.gz' \
-        -printf '%T@ %p\n' 2>/dev/null | sort -nr | head -n 1 | cut -d' ' -f2-
+    # Ad zaman damgasi icerdigi icin son eslesme en yeni yedektir.
+    local path newest=""
+    for path in "${BACKUP_DIR}"/nessus-snapshot_*.tar.gz; do
+        [[ -f "${path}" ]] && newest="${path}"
+    done
+    printf '%s' "${newest}"
 }
 
 restore_backup() {
@@ -366,7 +453,10 @@ restore_backup() {
     info "Yedek imaj Docker'a yukleniyor..."
     gzip -dc -- "${archive}" | "${DOCKER_CMD[@]}" load >/dev/null
 
+    # --pull never: etiket arsivde yoksa Docker Hub'daki ayni adli yabanci bir
+    # imaj indirilip calistirilmasin.
     "${DOCKER_CMD[@]}" run \
+        --pull never \
         --name "${CONTAINER_NAME}" \
         --detach \
         --restart unless-stopped \
@@ -392,7 +482,7 @@ remove_container() {
 
 engine_start() {
     docker_installed || die "Docker kurulu degil."
-    as_root systemctl start docker.service
+    docker_service start
     wait_for_docker || die "Docker servisi baslatilamadi."
     success "Docker motoru baslatildi."
 }
@@ -412,18 +502,40 @@ engine_stop() {
         printf '%s\n' "${running_names}"
     fi
     confirm_phrase "DOCKER DURDUR"
-    as_root systemctl stop docker.service docker.socket
+    docker_service stop
     success "Docker motoru durduruldu. Konteyner verileri silinmedi."
+}
+
+package_installed() {
+    case "$1" in
+        apt-get)    [[ "$(dpkg-query -W -f '${db:Status-Status}' "$2" 2>/dev/null || true)" == installed ]] ;;
+        dnf|zypper) rpm -q "$2" >/dev/null 2>&1 ;;
+        pacman)     pacman -Qq "$2" >/dev/null 2>&1 ;;
+        apk)        apk info -e "$2" >/dev/null 2>&1 ;;
+    esac
 }
 
 engine_uninstall() {
     docker_installed || die "Docker zaten kurulu degil."
-    command -v pacman >/dev/null 2>&1 || \
-        die "Otomatik paket kaldirma yalnizca Arch Linux/pacman icin destekleniyor."
+
+    local pm package
+    local -a candidates=() packages=()
+    pm="$(detect_package_manager)" || die "Desteklenen paket yoneticisi bulunamadi; Docker'i elle kaldirin."
+    case "${pm}" in
+        apt-get|dnf) candidates=(docker.io moby-engine docker-ce docker-ce-cli docker-cli) ;;
+        *)           candidates=(docker) ;;
+    esac
+    for package in "${candidates[@]}"; do
+        if package_installed "${pm}" "${package}"; then
+            packages+=("${package}")
+        fi
+    done
+    (( ${#packages[@]} > 0 )) || \
+        die "Docker ${pm} ile kurulmamis gorunuyor; kurdugunuz yontemle kaldirin."
 
     if ! docker_ready; then
         info "Konteyner denetimi icin Docker motoru gecici olarak baslatiliyor..."
-        as_root systemctl start docker.service
+        docker_service start
         wait_for_docker || die "Docker baslatilamadi; konteynerler denetlenmeden paket kaldirilmadi."
     fi
     select_docker_command
@@ -440,8 +552,14 @@ engine_uninstall() {
 
     warn "Docker paketi sistemden kaldirilacak. /var/lib/docker otomatik silinmeyecek."
     confirm_phrase "DOCKER PAKETINI KALDIR"
-    as_root systemctl disable --now docker.service docker.socket 2>/dev/null || true
-    as_root pacman -Rns docker
+    docker_service disable
+    case "${pm}" in
+        apt-get) as_root apt-get remove "${packages[@]}" ;;
+        dnf)     as_root dnf remove "${packages[@]}" ;;
+        pacman)  as_root pacman -Rns "${packages[@]}" ;;
+        zypper)  as_root zypper remove "${packages[@]}" ;;
+        apk)     as_root apk del "${packages[@]}" ;;
+    esac
     success "Docker paketi kaldirildi; Docker veri dizini bilerek silinmedi."
 }
 
@@ -451,7 +569,7 @@ enable_protection() {
         return 0
     fi
 
-    if id -nG "${CALLING_USER}" | tr ' ' '\n' | grep -Fxq docker; then
+    if [[ " $(id -nG "${CALLING_USER}") " == *" docker "* ]]; then
         warn "${CALLING_USER}, docker grubundan cikarilacak. Betik gerektiginde sudo parolasi isteyecek."
         confirm_phrase "KORUMAYI ETKINLESTIR"
         as_root gpasswd -d "${CALLING_USER}" docker
@@ -523,22 +641,22 @@ interactive_menu() {
         local choice
         read -r choice
         case "${choice}" in
-            1) install_all ;;
-            2) start_container ;;
-            3) stop_container ;;
-            4) restart_container ;;
+            1) with_lock install_all ;;
+            2) with_lock start_container ;;
+            3) with_lock stop_container ;;
+            4) with_lock restart_container ;;
             5) show_status ;;
             6) show_logs ;;
             7) open_web_ui ;;
-            8) pull_latest_image ;;
-            9) backup_container yes ;;
-            10) restore_backup ;;
-            11) remove_container ;;
-            12) engine_start ;;
-            13) engine_stop ;;
-            14) engine_uninstall ;;
-            15) enable_protection ;;
-            16) disable_protection ;;
+            8) with_lock pull_latest_image ;;
+            9) with_lock backup_container yes ;;
+            10) with_lock restore_backup ;;
+            11) with_lock remove_container ;;
+            12) with_lock engine_start ;;
+            13) with_lock engine_stop ;;
+            14) with_lock engine_uninstall ;;
+            15) with_lock enable_protection ;;
+            16) with_lock disable_protection ;;
             0) exit 0 ;;
             *) warn "Gecersiz secim." ;;
         esac
@@ -554,22 +672,22 @@ main() {
 
     case "${1:-}" in
         "") interactive_menu ;;
-        install) install_all ;;
-        start) start_container ;;
-        stop) stop_container ;;
-        restart) restart_container ;;
+        install) with_lock install_all ;;
+        start) with_lock start_container ;;
+        stop) with_lock stop_container ;;
+        restart) with_lock restart_container ;;
         status) show_status ;;
         logs) show_logs ;;
         open) open_web_ui ;;
-        pull) pull_latest_image ;;
-        backup) backup_container yes ;;
-        restore) restore_backup "${2:-}" ;;
-        remove) remove_container ;;
-        engine-start) engine_start ;;
-        engine-stop) engine_stop ;;
-        engine-uninstall) engine_uninstall ;;
-        protect) enable_protection ;;
-        unprotect) disable_protection ;;
+        pull) with_lock pull_latest_image ;;
+        backup) with_lock backup_container yes ;;
+        restore) with_lock restore_backup "${2:-}" ;;
+        remove) with_lock remove_container ;;
+        engine-start) with_lock engine_start ;;
+        engine-stop) with_lock engine_stop ;;
+        engine-uninstall) with_lock engine_uninstall ;;
+        protect) with_lock enable_protection ;;
+        unprotect) with_lock disable_protection ;;
         *) show_help; die "Bilinmeyen komut: $1" ;;
     esac
 }
