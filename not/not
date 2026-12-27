@@ -1,0 +1,1501 @@
+#!/usr/bin/env bash
+#
+# not — terminal için renkli, hızlı not alma aracı.
+#
+# Notlar yalnızca bu bilgisayarda, aşağıdaki depoda tutulur.
+#
+# Depo:  ${NOT_DIZINI:-${XDG_STATE_HOME:-$HOME/.local/state}/notlar}/
+#   klasorler/<klasör>/notlar.tsv   Her klasörün kendi not dosyası
+#   aktif-klasor                    Etkin klasörün adı
+#
+# Kayıt biçimi (alanlar '|' ile ayrılır):
+#   oluşturma|güncelleme|sabit|etiketler|başlık|gövde
+#   '\' -> '\\' , '|' -> '\p' , satır sonu -> '\n'  şeklinde kodlanır.
+#
+# Kullanım: not --help
+
+set -euo pipefail
+umask 077
+
+DIZIN="${NOT_DIZINI:-${XDG_STATE_HOME:-$HOME/.local/state}/notlar}"
+KLASOR_DIZIN="$DIZIN/klasorler"
+AKTIF_DOSYA="$DIZIN/aktif-klasor"
+GECMIS_DIZIN="$DIZIN/gecmis"
+VARSAYILAN_KLASOR="genel"
+AKTIF_KLASOR="$VARSAYILAN_KLASOR"
+DOSYA="$KLASOR_DIZIN/$VARSAYILAN_KLASOR/notlar.tsv"
+
+# ------------------------------------------------------------------ renkler
+R=$'\e[0m'
+K=$'\e[1m'
+DIM=$'\e[2m'
+KIRMIZI=$'\e[31m'
+YESIL=$'\e[32m'
+SARI=$'\e[33m'
+MOR=$'\e[35m'
+TURKUAZ=$'\e[36m'
+BEYAZ=$'\e[37m'
+BG_MOR=$'\e[45m'
+BG_KOYU=$'\e[100m'
+
+# ------------------------------------------------------- readline istemleri
+# Renk kodları \001 ... \002 arasına alınır: readline bu aralığı görünmez
+# sayar. Böylece uzun/yapıştırılmış satırlarda imleç ve satırlar kaymaz.
+P_BASLIK=$'\001\e[1m\002Başlık:\001\e[0m\002 '
+P_ETIKET=$'\001\e[1m\002Etiketler\001\e[0m\002 \001\e[2m\002(virgülle, boş bırakılabilir)\001\e[0m\002: '
+P_BASLIK_D=$'\001\e[1m\002Başlık:\001\e[0m\002 '
+P_ETIKET_D=$'\001\e[1m\002Etiketler:\001\e[0m\002 '
+P_SECIM=$'\001\e[1m\002Seçim:\001\e[0m\002 '
+P_KLASOR=$'\001\e[1m\002Klasör adı\001\e[0m\002 \001\e[2m\002(ad/numara · boş: iptal · +ad: yeni klasör)\001\e[0m\002: '
+P_ARA=$'\001\e[1m\002Ara:\001\e[0m\002 '
+P_NO=$'\001\e[1m\002Not numarası:\001\e[0m\002 '
+
+# tek satırı readline ile okur: oku DEĞİŞKEN İSTEM [VARSAYILAN]
+oku() {
+  local __var="$1" __istem="$2" __varsayilan="${3-}" __deger
+  if [[ -n "$__varsayilan" ]]; then
+    IFS= read -r -e -i "$__varsayilan" -p "$__istem" __deger || __deger="$__varsayilan"
+  else
+    IFS= read -r -e -p "$__istem" __deger || __deger=""
+  fi
+  printf -v "$__var" '%s' "$__deger"
+}
+
+# e/H onayı ister; yalnızca 'e' (veya 'evet') için 0 döner.
+onay() {
+  local cevap
+  printf '%s %s[e/H]%s ' "$1" "$DIM" "$R"
+  IFS= read -r -e cevap || cevap=""
+  [[ "$cevap" =~ ^([eE]|[eE][vV][eE][tT])$ ]]
+}
+
+# "Devam için Enter" beklemesi (satır düzenlemeye gerek yok).
+duraklat() {
+  printf "${DIM}Devam için Enter...${R}"
+  IFS= read -r _ || true
+}
+
+# ------------------------------------------------------- metin yardımcıları
+# ANSI renk kodlarını soyarak görünür (ekranda kaplayan) uzunluğu verir.
+gorunur() {
+  local t
+  t=$(printf '%s' "$1" | sed $'s/\033\[[0-9;]*m//g')
+  printf '%s' "${#t}"
+}
+
+# satırı hedef görünür genişliğe kadar boşlukla tamamlar (renk korunur).
+pad_gorunur() {
+  local satir="$1" hedef="$2" u eksik i
+  u=$(gorunur "$satir")
+  eksik=$((hedef - u))
+  [[ $eksik -lt 0 ]] && eksik=0
+  printf '%s' "$satir"
+  for ((i = 0; i < eksik; i++)); do printf ' '; done
+}
+
+# terminal genişliği (bilinmiyorsa 100).
+term_w() {
+  local w=0
+  w=$(tput cols 2>/dev/null || echo 0)
+  ((w <= 0)) && w="${COLUMNS:-0}"
+  ((w <= 0)) && w=100
+  printf '%s' "$w"
+}
+
+# Tek satırlık metni ekrana güvenle basılır hâle getirir: sekmeyi boşluğa
+# çevirir, terminal kaçış dizilerini başlatan denetim karakterlerini atar.
+# Yalnızca görüntü içindir; kayıtlı not değişmez.
+guvenli() {
+  local s="${1//$'\t'/    }"
+  printf '%s' "${s//[[:cntrl:]]/}"
+}
+
+# metni verilen görünür genişliğe göre kelime kaydırarak sarar.
+sar() {
+  local metin="$1" w="$2" parca
+  ((w < 1)) && w=1
+  while IFS= read -r parca || [[ -n "$parca" ]]; do
+    local kalan
+    kalan=$(guvenli "$parca")
+    while ((${#kalan} > w)); do
+      local kesme="${kalan:0:w}"
+      local son_bosluk="${kesme% *}"
+      if [[ "$son_bosluk" == "$kesme" ]]; then
+        printf '%s\n' "$kesme"
+        kalan="${kalan:w}"
+      else
+        printf '%s\n' "$son_bosluk"
+        kalan="${kalan:$((${#son_bosluk} + 1))}"
+      fi
+    done
+    printf '%s\n' "$kalan"
+  done <<<"$metin"
+}
+
+# ------------------------------------------------------------- kodlama
+kodla() {
+  local s="$1"
+  s="${s//\\/\\\\}"
+  s="${s//|/\\p}"
+  s="${s//$'\n'/\\n}"
+  printf '%s' "$s"
+}
+
+coz() {
+  local s="$1" ph=$'\x01'
+  s="${s//\\\\/$ph}"
+  s="${s//\\n/$'\n'}"
+  s="${s//\\p/|}"
+  s="${s//$ph/\\}"
+  printf '%s' "$s"
+}
+
+# ------------------------------------------------------------- zaman
+zaman_damgasi() {
+  local gun ay_no yil idx
+  gun=$(date +%d)
+  gun=$((10#$gun))
+  ay_no=$(date +%m)
+  yil=$(date +%Y)
+  local aylar=(Ocak Şubat Mart Nisan Mayıs Haziran Temmuz Ağustos Eylül Ekim Kasım Aralık)
+  idx=$((10#$ay_no - 1))
+  printf '%s %s %s' "$gun" "${aylar[$idx]}" "$yil"
+}
+
+saat_damgasi() {
+  date +%H:%M
+}
+
+# ------------------------------------------------------------- hata/mesaj
+hata() { printf "${KIRMIZI}✘ %s${R}\n" "$1" >&2; }
+basari() { printf "${YESIL}✔ %s${R}\n" "$1"; }
+bilgi() { printf "${TURKUAZ}» %s${R}\n" "$1"; }
+
+# ------------------------------------------------------------- klasörler
+klasor_adi_gecerli() {
+  local ad="$1"
+  [[ -n "$ad" ]] || {
+    hata "Klasör adı boş olamaz."
+    return 1
+  }
+  if [[ "$ad" == "." || "$ad" == ".." || "$ad" == */* || "$ad" == *$'\n'* ]]; then
+    hata "Geçersiz klasör adı: $ad"
+    return 1
+  fi
+  if [[ "$ad" == *[[:cntrl:]]* ]]; then
+    hata "Klasör adında denetim karakteri olamaz."
+    return 1
+  fi
+  if [[ "$ad" == .* ]]; then
+    hata "Klasör adı '.' ile başlayamaz."
+    return 1
+  fi
+  return 0
+}
+
+klasor_yolu() { printf '%s' "$KLASOR_DIZIN/$1"; }
+klasor_dosyasi() { printf '%s/notlar.tsv' "$(klasor_yolu "$1")"; }
+klasor_var() { [[ -d "$(klasor_yolu "$1")" ]]; }
+
+klasorleri_listele() {
+  local yol
+  for yol in "$KLASOR_DIZIN"/*/; do
+    yol="${yol%/}"
+    [[ -d "$yol" && ! -L "$yol" ]] && printf '%s\n' "${yol##*/}"
+  done | LC_ALL=C sort || true
+}
+
+# Toplam klasör sayısı (boş satırlar sayılmaz).
+klasor_sayisi() {
+  klasorleri_listele | awk 'NF { n++ } END { print n + 0 }'
+}
+
+klasor_not_sayisi() {
+  local f
+  f=$(klasor_dosyasi "$1")
+  [[ -f "$f" ]] || {
+    printf '0'
+    return 0
+  }
+  awk 'NF { n++ } END { print n + 0 }' "$f" 2>/dev/null
+}
+
+# Etkin klasörü belirler, depoyu hazırlar ve eski tek dosyalı düzeni taşır.
+depoyu_hazirla() {
+  mkdir -p "$DIZIN" "$KLASOR_DIZIN" "$GECMIS_DIZIN"
+
+  # Eski sürümdeki tek notlar.tsv dosyasını 'genel' klasörüne taşı.
+  if [[ -f "$DIZIN/notlar.tsv" && ! -e "$KLASOR_DIZIN/$VARSAYILAN_KLASOR/notlar.tsv" ]]; then
+    mkdir -p "$KLASOR_DIZIN/$VARSAYILAN_KLASOR"
+    mv "$DIZIN/notlar.tsv" "$KLASOR_DIZIN/$VARSAYILAN_KLASOR/notlar.tsv"
+  fi
+
+  local ad=""
+  if [[ -n "${NOT_KLASOR:-}" ]]; then
+    ad="$NOT_KLASOR"
+  elif [[ -f "$AKTIF_DOSYA" ]]; then
+    IFS= read -r ad <"$AKTIF_DOSYA" || true
+  fi
+  [[ -z "$ad" ]] && ad="$VARSAYILAN_KLASOR"
+  klasor_adi_gecerli "$ad" || exit 1
+
+  AKTIF_KLASOR="$ad"
+  mkdir -p "$KLASOR_DIZIN/$AKTIF_KLASOR"
+  DOSYA="$KLASOR_DIZIN/$AKTIF_KLASOR/notlar.tsv"
+}
+
+# Etkin klasörü değiştirir (yoksa oluşturur) ve tercihi kalıcılaştırır.
+klasor_sec() {
+  local ad="$1"
+  klasor_adi_gecerli "$ad" || return 1
+  if ! klasor_var "$ad"; then
+    mkdir -p "$(klasor_yolu "$ad")"
+    bilgi "'$ad' klasörü oluşturuldu."
+  fi
+  printf '%s\n' "$ad" >"$AKTIF_DOSYA"
+  AKTIF_KLASOR="$ad"
+  DOSYA="$(klasor_dosyasi "$ad")"
+  basari "Klasör: $AKTIF_KLASOR"
+}
+
+toplam_not() {
+  [[ -f "$DOSYA" ]] || {
+    printf '0'
+    return
+  }
+  # Boş satırlar sayılmaz; yükleme sırasındaki numaralarla birebir uyumlu.
+  awk 'NF { n++ } END { print n + 0 }' "$DOSYA" 2>/dev/null
+}
+
+# ------------------------------------------------------------- yükleme
+declare -a A_OLC A_GNL A_SBT A_ETK A_BAS A_GOV
+TOPLAM=0
+
+yukle() {
+  A_OLC=()
+  A_GNL=()
+  A_SBT=()
+  A_ETK=()
+  A_BAS=()
+  A_GOV=()
+  TOPLAM=0
+  [[ -f "$DOSYA" ]] || return 0
+  local satir olc gnl sbt etk bas gov
+  while IFS= read -r satir || [[ -n "$satir" ]]; do
+    [[ -z "$satir" ]] && continue
+    TOPLAM=$((TOPLAM + 1))
+    IFS='|' read -r olc gnl sbt etk bas gov <<<"$satir"
+    A_OLC[$TOPLAM]="$olc"
+    A_GNL[$TOPLAM]="$gnl"
+    A_SBT[$TOPLAM]="${sbt:-0}"
+    A_ETK[$TOPLAM]="$(coz "${etk:-}")"
+    A_BAS[$TOPLAM]="$(coz "${bas:-}")"
+    A_GOV[$TOPLAM]="$(coz "${gov:-}")"
+  done <"$DOSYA"
+}
+
+# ------------------------------------------------------------- kilit
+# Not dosyası baştan yazılırken başka bir terminalin eklediği not kaybolmasın.
+# flock yoksa kilitsiz devam eder.
+kilitle() {
+  command -v flock >/dev/null || return 0
+  exec 9>"$DIZIN/.kilit"
+  flock 9
+}
+kilidi_ac() { exec 9>&-; }
+
+# Kullanıcı düzenlerken/onaylarken dosya değişmiş olabilir: kilitleyip yeniden
+# yükler ve N numaralı kaydın hâlâ aynı kayıt olduğunu denetler.
+kilitle_ve_dogrula() {
+  local no="$1" once="$2"
+  kilitle
+  yukle
+  if ((no > TOPLAM)) || [[ "$(kayit_satiri "$no")" != "$once" ]]; then
+    kilidi_ac
+    hata "#$no bu sırada başka bir yerde değişti; işlem uygulanmadı."
+    return 1
+  fi
+}
+
+kayit_satiri() {
+  kayit_uret "${A_OLC[$1]}" "${A_GNL[$1]}" "${A_SBT[$1]}" \
+    "${A_ETK[$1]}" "${A_BAS[$1]}" "${A_GOV[$1]}"
+}
+
+# ------------------------------------------------------------- doğrulama
+not_numarasini_dogrula() {
+  local no="$1"
+  if [[ "$no" =~ ^[0-9]+$ ]]; then
+    while [[ ${#no} -gt 1 && "$no" == 0* ]]; do no="${no#0}"; done
+    [[ ${#no} -le 9 ]] || { hata "Not numarası çok büyük."; return 1; }
+    no=$((10#$no))
+  fi
+  if [[ ! -f "$DOSYA" || ! -s "$DOSYA" ]]; then
+    hata "Kayıtlı not yok."
+    return 1
+  fi
+  if [[ ! "$no" =~ ^[0-9]+$ ]]; then
+    hata "Not numarası bir sayı olmalı."
+    return 1
+  fi
+  local t
+  t=$(toplam_not)
+  no=$((10#$no))
+  if ((no < 1 || no > t)); then
+    hata "$no numaralı not yok (toplam $t not)."
+    return 1
+  fi
+}
+
+# ------------------------------------------------------------- görsel
+banner() {
+  local w ic cizgi
+  w=$(term_w)
+  ((w > 84)) && w=84
+  ic=$((w - 2))
+  cizgi=$(printf '═%.0s' $(seq 1 $ic))
+  local baslik="  N O T L A R  "
+  local sol=$(((ic - ${#baslik}) / 2))
+  local sag=$((ic - ${#baslik} - sol))
+  printf "${MOR}╔%s╗${R}\n" "$cizgi"
+  printf "${MOR}║${R}%*s${MOR}${K}${BEYAZ}%s${R}%*s${MOR}║${R}\n" \
+    "$sol" "" "$baslik" "$sag" ""
+  printf "${MOR}╚%s╝${R}\n" "$cizgi"
+  local t k
+  t=$(toplam_not)
+  k=$(klasor_sayisi)
+  printf "${DIM}  ${MOR}▸${R}${DIM} %s  ·  %s not  ·  %s klasör  ·  %s${R}\n\n" \
+    "$AKTIF_KLASOR" "$t" "$k" "$(zaman_damgasi)"
+}
+
+# bölüm başlığı (sabitlenmişler / notlar / arama sonuçları)
+bolum() {
+  local metin="$1"
+  printf "${BG_MOR}${K}${BEYAZ}  %s  ${R}\n\n" "$metin"
+}
+
+# kart çerçevesinin bir iç satırını basar
+cerceve_satir() {
+  local icerik="$1" ic="$2"
+  printf "${MOR}│${R} "
+  pad_gorunur "$icerik" "$ic"
+  printf " ${MOR}│${R}\n"
+}
+
+# tek bir notu kutu içinde gösterir
+kart() {
+  local no="$1"
+  if [[ "$no" =~ ^[0-9]+$ ]]; then
+    while [[ ${#no} -gt 1 && "$no" == 0* ]]; do no="${no#0}"; done
+    [[ ${#no} -le 9 ]] || { hata "Not numarası çok büyük."; return 1; }
+    no=$((10#$no))
+  fi
+  local w ic cizgi
+  w=$(term_w)
+  ((w > 96)) && w=96
+  ic=$((w - 4))
+  ((ic < 34)) && ic=34
+  cizgi=$(printf '─%.0s' $(seq 1 $((ic + 2))))
+  printf "${MOR}╭%s╮${R}\n" "$cizgi"
+
+  local pin
+  if [[ "${A_SBT[$no]:-0}" == "1" ]]; then
+    pin="${SARI}${K}★${R} "
+  else
+    pin="  "
+  fi
+  cerceve_satir "${pin}${TURKUAZ}${K}${no})${R} ${K}${BEYAZ}$(guvenli "${A_BAS[$no]}")${R}" "$ic"
+
+  if [[ -n "${A_ETK[$no]}" ]]; then
+    local sonuc="" e
+    local -a etkler
+    IFS=',' read -ra etkler <<<"${A_ETK[$no]}"
+    for e in "${etkler[@]}"; do
+      [[ -n "$e" ]] && sonuc+="${MOR}#$(guvenli "${e// /}")${R} "
+    done
+    cerceve_satir "   ${sonuc}" "$ic"
+  fi
+
+  local gov="${A_GOV[$no]}"
+  if [[ -n "$gov" ]]; then
+    cerceve_satir "" "$ic"
+    local satir
+    while IFS= read -r satir; do
+      cerceve_satir "   ${BEYAZ}${satir}${R}" "$ic"
+    done < <(sar "$gov" "$((ic - 3))")
+  fi
+
+  cerceve_satir "" "$ic"
+  local alt="   ${DIM}${A_OLC[$no]}"
+  if [[ "${A_GNL[$no]}" != "${A_OLC[$no]}" ]]; then
+    alt+=" · düzenlendi ${A_GNL[$no]}"
+  fi
+  alt+="${R}"
+  cerceve_satir "$alt" "$ic"
+
+  printf "${MOR}╰%s╯${R}\n\n" "$cizgi"
+}
+
+# ------------------------------------------------------------- ekleme
+# Tam ekran düzenleme; içerik ayrı dosyada, ekran /dev/tty üzerinde.
+terminal_ile_oku() {
+  # -I: bulunulan dizindeki aynı adlı .py dosyaları modül yerine çalışmasın.
+  if ! python3 -I -c 'import curses' 2>/dev/null; then
+    hata "Terminal düzenleyicisi için Python 3 ve curses modülü gerekli (openSUSE: python3-curses); --editor kullanın."
+    return 1
+  fi
+  local gecici sonuc
+  gecici=$(mktemp "${TMPDIR:-/tmp}/not.XXXXXX") || return 1
+  printf '%s' "${1-}" >"$gecici"
+  if python3 -I - "$gecici" <<'PYEDITOR'
+import curses, os, sys, unicodedata
+path = sys.argv[1]
+text = open(path, encoding="utf-8").read()
+def width(c):
+    if unicodedata.combining(c): return 0
+    if c == "\t": return 4
+    if unicodedata.category(c).startswith("C"): return 1
+    return 2 if unicodedata.east_asian_width(c) in "WF" else 1
+def visible(c):
+    return "    " if c == "\t" else ("?" if unicodedata.category(c).startswith("C") else c)
+def is_word_char(c):
+    return c == "_" or c.isalnum()
+def word_move(value, pos, direction):
+    # Ctrl+Sol/Sağ davranışı: noktalama ve boşlukları da atlayarak
+    # bir sonraki/önceki kelimenin başına gider.
+    if direction > 0:
+        while pos < len(value) and is_word_char(value[pos]):
+            pos += 1
+        while pos < len(value) and not is_word_char(value[pos]):
+            pos += 1
+    else:
+        while pos > 0 and not is_word_char(value[pos-1]):
+            pos -= 1
+        while pos > 0 and is_word_char(value[pos-1]):
+            pos -= 1
+    return pos
+def edit(win):
+    global text
+    pos, top = 0, 0
+    curses.raw(); win.keypad(True)
+    # Bracketed paste: pasted newlines and control characters are data.
+    sys.stdout.write("\x1b[?2004h"); sys.stdout.flush()
+    paste = False
+    while True:
+        h, w = win.getmaxyx(); cols = max(1, w-1); rows = max(1, h-2)
+        layout = [(0,0)]; rendered = [""]; row = col = 0
+        for c in text:
+            if c == "\n":
+                row += 1; col = 0; rendered.append("")
+            else:
+                size = min(width(c), cols)
+                if col + size > cols:
+                    row += 1; col = 0; rendered.append("")
+                    layout[-1] = (row,col)
+                rendered[row] += visible(c); col += size
+            layout.append((row,col))
+        cy,cx = layout[pos]
+        top = min(top, cy); top = max(top, cy-rows+1)
+        win.erase()
+        def put(y, value):
+            if 0 <= y < h:
+                try: win.addnstr(y,0,value,max(0,w-1))
+                except curses.error: pass
+        put(0,"NOT | Ctrl+Sol/Sağ: kelime | Ctrl+S: kaydet | Ctrl+Q: iptal")
+        for n in range(rows):
+            if top+n < len(rendered): put(n+1,rendered[top+n])
+        put(h-1,f"Satır {text[:pos].count(chr(10))+1} | Görsel kaydırma; satır sonları korunur")
+        try: win.move(min(h-1,cy-top+1),min(w-1,cx))
+        except curses.error: pass
+        win.refresh()
+        key = win.get_wch()
+        if key == "\x1b":
+            # Yapıştırma ve değiştiricili yön tuşlarının bilinen dizilerini tüket.
+            seq = ""; win.timeout(30)
+            try:
+                for _ in range(5): seq += str(win.get_wch())
+            except curses.error: pass
+            finally: win.timeout(-1)
+            if seq == "[200~": paste = True
+            elif seq == "[201~": paste = False
+            elif not paste and seq in ("[1;5D", "[5D", "[3;5D"):
+                pos = word_move(text, pos, -1)
+            elif not paste and seq in ("[1;5C", "[5C", "[3;5C"):
+                pos = word_move(text, pos, 1)
+            continue
+        if not paste and key == "\x11": return False
+        if not paste and key == "\x13": return True
+        if key == curses.KEY_RESIZE: continue
+        if not paste and isinstance(key, int):
+            # ncurses, kLFT5/kRIT5 gibi tanımlı dizileri doğrudan uzatılmış
+            # tuş kodlarına dönüştürür; bu yüzden yalnızca ESC dizisini
+            # dinlemek yeterli değildir.
+            key_name = curses.keyname(key)
+            if key_name == b"kLFT5":
+                pos = word_move(text, pos, -1); continue
+            if key_name == b"kRIT5":
+                pos = word_move(text, pos, 1); continue
+        if not paste and key in (curses.KEY_LEFT, curses.KEY_RIGHT):
+            pos = max(0,min(len(text),pos+(-1 if key == curses.KEY_LEFT else 1))); continue
+        if not paste and key in (curses.KEY_UP,curses.KEY_DOWN,curses.KEY_PPAGE,curses.KEY_NPAGE):
+            step = -1 if key == curses.KEY_UP else 1
+            if key == curses.KEY_PPAGE: step = -rows
+            if key == curses.KEY_NPAGE: step = rows
+            target = max(0,min(len(rendered)-1,cy+step))
+            candidates = [i for i,v in enumerate(layout) if v[0] == target]
+            if candidates: pos = min(candidates,key=lambda i: abs(layout[i][1]-cx))
+            continue
+        if not paste and key in (curses.KEY_HOME,curses.KEY_END):
+            candidates = [i for i,v in enumerate(layout) if v[0] == cy]
+            pos = candidates[0] if key == curses.KEY_HOME else candidates[-1]; continue
+        if not paste and key in (curses.KEY_BACKSPACE,"\x7f","\b"):
+            if pos: text = text[:pos-1]+text[pos:]; pos -= 1
+        elif not paste and key == curses.KEY_DC:
+            text = text[:pos]+text[pos+1:]
+        elif isinstance(key,str):
+            if key == "\r": key = "\n"
+            if paste or key in "\n\t" or key.isprintable():
+                text = text[:pos]+key+text[pos:]; pos += len(key)
+try:
+    # Python source arrives on stdin; curses must use the controlling terminal.
+    tty = os.open('/dev/tty', os.O_RDWR)
+    try:
+        os.dup2(tty,0); os.dup2(tty,1)
+        saved = curses.wrapper(edit)
+    finally: os.close(tty)
+    if saved:
+        with open(path,'w',encoding='utf-8',newline='') as f: f.write(text)
+    else: sys.exit(2)
+finally:
+    with open('/dev/tty','w') as tty: tty.write("\x1b[?2004l")
+PYEDITOR
+  then
+    cat "$gecici"
+    rm -f "$gecici"
+  else
+    sonuc=$?
+    rm -f "$gecici"
+    hata "Düzenleme kaydedilmedi."
+    return "$sonuc"
+  fi
+}
+
+editor_ile_oku() {
+  local gecici ed sonuc
+  local -a argv
+  gecici=$(mktemp "${TMPDIR:-/tmp}/not.XXXXXX") || return 1
+  printf '%s' "${1-}" >"$gecici"
+  ed="${VISUAL:-${EDITOR:-}}"
+  [[ -n "$ed" ]] || ed=$(command -v nano || command -v vim || command -v vi || true)
+  if [[ -z "$ed" ]]; then
+    rm -f "$gecici"; hata "VISUAL veya EDITOR ayarlayın."; return 1
+  fi
+  # Basit boşlukla ayrılan seçenekler desteklenir; kabuk kodu çalıştırılmaz.
+  read -r -a argv <<<"$ed"
+  if "${argv[@]}" "$gecici" </dev/tty >/dev/tty 2>&1; then
+    cat "$gecici"; rm -f "$gecici"
+  else
+    sonuc=$?; rm -f "$gecici"
+    hata "Editör başarısız; not değiştirilmedi."; return "$sonuc"
+  fi
+}
+
+# etiketleri normalleştirir: boşlukları ve baştaki '#' işaretini atar, boşları çıkarır.
+etiket_normalize() {
+  local girdi="$1" e sonuc=""
+  local -a parcalar
+  IFS=',' read -ra parcalar <<<"$girdi"
+  for e in "${parcalar[@]}"; do
+    e="${e// /}"
+    e="${e#\#}"
+    [[ -z "$e" ]] && continue
+    if [[ -z "$sonuc" ]]; then sonuc="$e"; else sonuc+=",$e"; fi
+  done
+  printf '%s' "$sonuc"
+}
+
+# kaydı stdout'a basar (çağıran uygun dosyaya yönlendirir)
+kayit_uret() {
+  local olc="$1" gnl="$2" sbt="$3" etk="$4" bas="$5" gov="$6"
+  printf '%s|%s|%s|%s|%s|%s\n' \
+    "$(kodla "$olc")" "$(kodla "$gnl")" "$sbt" \
+    "$(kodla "$etk")" "$(kodla "$bas")" "$(kodla "$gov")"
+}
+
+satir_yaz() {
+  depoyu_hazirla
+  kilitle
+  kayit_uret "$@" >>"$DOSYA"
+  kilidi_ac
+}
+
+not_ekle() {
+  local baslik="$1" etiket="$2" govde="$3"
+  local ts
+  ts="$(zaman_damgasi) $(saat_damgasi)"
+  satir_yaz "$ts" "$ts" "0" "$etiket" "$baslik" "$govde"
+  local yeni
+  yeni=$(toplam_not)
+  basari "Not #$yeni eklendi."
+  printf "${K}%s${R}\n\n" "$(guvenli "$baslik")"
+}
+
+komut_ekle() {
+  local baslik="" etiket="" govde="" editor=0
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      -b | --baslik)
+        [[ $# -ge 2 ]] || { hata "$1 için değer gerekli."; return 1; }
+        baslik="$2"
+        shift 2
+        ;;
+      --baslik=*)
+        baslik="${1#*=}"
+        shift
+        ;;
+      -e | --etiket)
+        [[ $# -ge 2 ]] || { hata "$1 için değer gerekli."; return 1; }
+        etiket="$2"
+        shift 2
+        ;;
+      --etiket=*)
+        etiket="${1#*=}"
+        shift
+        ;;
+      -E | --editor)
+        editor=1
+        shift
+        ;;
+      --)
+        shift
+        while [[ $# -gt 0 ]]; do
+          if [[ -z "$govde" ]]; then govde="$1"; else govde+=$'\n'"$1"; fi
+          shift
+        done
+        break
+        ;;
+      -*)
+        hata "Bilinmeyen seçenek: $1"
+        exit 1
+        ;;
+      *)
+        if [[ -z "$govde" ]]; then govde="$1"; else govde+=$'\n'"$1"; fi
+        shift
+        ;;
+    esac
+  done
+
+  # Boru / here-doc ile gelindiyse etkileşim kurma. Başlık verilmemişse
+  # ilk satır başlık, kalan satırlar gövde olur (pano yapıştırmak için ideal).
+  if ((editor)); then
+    [[ -n "$baslik" ]] || baslik="(başlıksız)"
+    govde=$(editor_ile_oku "$govde") || return 1
+    etiket=$(etiket_normalize "$etiket")
+  elif [[ -n "$govde" ]]; then
+    [[ -n "$baslik" ]] || baslik="(başlıksız)"
+    etiket=$(etiket_normalize "$etiket")
+  elif [[ ! -t 0 ]]; then
+    if [[ -z "$govde" ]]; then
+      if [[ -z "$baslik" ]]; then
+        IFS= read -r baslik || baslik=""
+        [[ -z "$baslik" ]] && baslik="(başlıksız)"
+      fi
+      govde=$(cat)
+    fi
+    etiket=$(etiket_normalize "$etiket")
+  else
+    if [[ -z "$baslik" ]]; then
+      oku baslik "$P_BASLIK"
+      [[ -z "$baslik" ]] && baslik="(başlıksız)"
+    fi
+    if [[ -z "$etiket" ]]; then
+      oku etiket "$P_ETIKET"
+    fi
+    etiket=$(etiket_normalize "$etiket")
+
+    if [[ -z "$govde" ]]; then
+      govde=$(terminal_ile_oku "") || return 1
+    fi
+  fi
+
+  if [[ -z "$govde" && "$baslik" == "(başlıksız)" ]]; then
+    hata "Boş not eklenmedi."
+    exit 1
+  fi
+  not_ekle "$baslik" "$etiket" "$govde"
+}
+
+# ------------------------------------------------------------- gösterim
+komut_goster() {
+  local no="$1"
+  if [[ "$no" =~ ^[0-9]+$ ]]; then
+    while [[ ${#no} -gt 1 && "$no" == 0* ]]; do no="${no#0}"; done
+    [[ ${#no} -le 9 ]] || { hata "Not numarası çok büyük."; return 1; }
+    no=$((10#$no))
+  fi
+  not_numarasini_dogrula "$no" || return 1
+  yukle
+  banner
+  kart "$no"
+}
+
+komut_liste() {
+  yukle
+  banner
+  if ((TOPLAM == 0)); then
+    printf "${DIM}  '%s' klasöründe henüz not yok.${R}\n" "$AKTIF_KLASOR"
+    printf "  ${TURKUAZ}not ekle${R} ile bu klasöre not ekleyebilirsin.\n"
+    printf "  ${TURKUAZ}not list${R} ile klasörleri görebilirsin.\n\n"
+    return 0
+  fi
+  local -a sabitler=() digerler=()
+  local i
+  for ((i = 1; i <= TOPLAM; i++)); do
+    if [[ "${A_SBT[$i]:-0}" == "1" ]]; then
+      sabitler+=("$i")
+    else
+      digerler+=("$i")
+    fi
+  done
+  if ((${#sabitler[@]})); then
+    bolum "SABİTLENMİŞ"
+    for i in "${sabitler[@]}"; do kart "$i"; done
+  fi
+  if ((${#digerler[@]})); then
+    ((${#sabitler[@]})) && bolum "DİĞER NOTLAR"
+    for i in "${digerler[@]}"; do kart "$i"; done
+  fi
+  printf "${DIM}  Toplam %d not · klasör: %s.${R}\n\n" "$TOPLAM" "$AKTIF_KLASOR"
+}
+
+komut_ara() {
+  [[ $# -ge 1 && -n "${1:-}" ]] || {
+    hata "Aranacak bir kelime gerekli."
+    exit 1
+  }
+  local desen="$1"
+  yukle
+  banner
+  shopt -s nocasematch
+  local -a bulunanlar=()
+  local i
+  for ((i = 1; i <= TOPLAM; i++)); do
+    if [[ "${A_BAS[$i]}" == *"$desen"* || "${A_GOV[$i]}" == *"$desen"* || "${A_ETK[$i]}" == *"$desen"* ]]; then
+      bulunanlar+=("$i")
+    fi
+  done
+  shopt -u nocasematch
+  if ((${#bulunanlar[@]} == 0)); then
+    printf "${DIM}  '%s' için sonuç bulunamadı.${R}\n\n" "$desen"
+    return 0
+  fi
+  bolum "ARAMA: $desen  (${#bulunanlar[@]} sonuç)"
+  for i in "${bulunanlar[@]}"; do kart "$i"; done
+}
+
+# ------------------------------------------------------------- klasör komutları
+komut_klasor_liste() {
+  depoyu_hazirla
+  local -a klasorler=()
+  mapfile -t klasorler < <(klasorleri_listele)
+  banner
+  local ad sayi not_toplam=0 numara=0
+  for ad in "${klasorler[@]}"; do
+    not_toplam=$((not_toplam + $(klasor_not_sayisi "$ad")))
+  done
+  bolum "KLASÖRLER (${#klasorler[@]})"
+  if ((${#klasorler[@]} == 0)); then
+    printf "  ${DIM}Henüz klasör yok.${R}\n"
+  else
+    local isaret
+    for ad in "${klasorler[@]}"; do
+      if [[ "$ad" == "$AKTIF_KLASOR" ]]; then
+        isaret="${YESIL}${K}▶${R}"
+      else
+        isaret=" "
+      fi
+      sayi=$(klasor_not_sayisi "$ad")
+      numara=$((numara + 1))
+      printf "  %s ${TURKUAZ}%2d)${R} " "$isaret" "$numara"
+      pad_gorunur "${K}${ad}${R}" 30
+      printf " ${DIM}%s not${R}\n" "$sayi"
+    done
+  fi
+  printf "  ${DIM}Toplam %d klasör · %d not${R}\n\n" "${#klasorler[@]}" "$not_toplam"
+  printf "  ${DIM}Geçmek için:${R} ${TURKUAZ}not -k \"ad\"${R}  ${DIM}veya${R} ${TURKUAZ}not klasor \"ad\"${R}\n"
+}
+
+komut_list() {
+  if [[ $# -gt 0 ]]; then
+    hata "not list yalnızca klasörleri listeler."
+    printf "  Klasör değiştirmek için: ${TURKUAZ}not -k \"ad\"${R} veya ${TURKUAZ}not klasor \"ad\"${R}\n" >&2
+    exit 1
+  fi
+  komut_klasor_liste
+}
+
+komut_klasor_sil() {
+  local ad="${1:-}"
+  [[ -n "$ad" ]] || {
+    hata "Silinecek klasör adı gerekli."
+    exit 1
+  }
+  klasor_adi_gecerli "$ad" || exit 1
+  klasor_var "$ad" || {
+    hata "'$ad' diye bir klasör yok."
+    exit 1
+  }
+  local sayi
+  sayi=$(klasor_not_sayisi "$ad")
+  if ! onay "${KIRMIZI}${K}'$ad' klasörü ($sayi not) silinecek.${R} Emin misin?"; then
+    printf "${DIM}İptal edildi.${R}\n"
+    return 0
+  fi
+  local yedek="$GECMIS_DIZIN/klasor-${ad// /_}-$(date +%Y%m%d-%H%M%S)"
+  mkdir -p "$GECMIS_DIZIN"
+  if ! mv "$(klasor_yolu "$ad")" "$yedek" 2>/dev/null; then
+    hata "Yedek alınamadı; klasör silinmedi."
+    return 1
+  fi
+  basari "'$ad' klasörü silindi (yedek: $GECMIS_DIZIN)."
+  if [[ "$AKTIF_KLASOR" == "$ad" ]]; then
+    klasor_sec "$VARSAYILAN_KLASOR" || true
+  fi
+}
+
+# Numaralar, listede görünen sıralamaya aittir; depo biçimi değişmez.
+klasor_hedefini_coz() {
+  local hedef="$1" no
+  local -a adlar=()
+  # Tamamen sayısal klasör adlarına açık erişim: =123.
+  if [[ "$hedef" =~ ^=([0-9]+)$ ]]; then
+    printf '%s' "${BASH_REMATCH[1]}"
+  elif [[ "$hedef" =~ ^[0-9]+$ ]]; then
+    no="$hedef"
+    while [[ ${#no} -gt 1 && "$no" == 0* ]]; do no="${no#0}"; done
+    [[ ${#no} -le 9 ]] || { hata "Geçersiz klasör numarası."; return 1; }
+    no=$((10#$no))
+    mapfile -t adlar < <(klasorleri_listele)
+    if ((no < 1 || no > ${#adlar[@]})); then
+      hata "Klasör #$hedef yok. Numaralar için: not klasor"
+      return 1
+    fi
+    printf '%s' "${adlar[$((no-1))]}"
+  else
+    printf '%s' "$hedef"
+  fi
+}
+
+komut_degistir() {
+  local ad="${1:-}"
+  [[ -n "$ad" ]] || {
+    hata "Klasör adı gerekli. Örnek: not -k \"okul\""
+    exit 1
+  }
+  ad=$(klasor_hedefini_coz "$ad") || return 1
+  klasor_sec "$ad" || return 1
+}
+
+komut_klasor() {
+  local alt="${1:-}"
+  [[ $# -gt 0 ]] && shift || true
+  if [[ $# -gt 1 ]]; then hata "Fazla klasör argümanı."; return 1; fi
+  case "$alt" in
+    "" | liste | list | ls | klasorler | klasörler)
+      komut_klasor_liste
+      ;;
+    ekle | add | olustur | oluştur | new)
+      local ad="${1:-}"
+      [[ -n "$ad" ]] || {
+        hata "Klasör adı gerekli. Örnek: not klasor ekle \"okul\""
+        exit 1
+      }
+      klasor_adi_gecerli "$ad" || exit 1
+      if klasor_var "$ad"; then
+        hata "'$ad' klasörü zaten var."
+        exit 1
+      fi
+      mkdir -p "$(klasor_yolu "$ad")"
+      basari "'$ad' klasörü oluşturuldu. Geçmek için: not -k \"$ad\""
+      ;;
+    sec | seç | gec | geç | gecis | geçiş | cd | switch | kullan | change | degistir | --change | --degistir)
+      komut_degistir "${1:-}"
+      ;;
+    sil | rm | delete)
+      komut_klasor_sil "${1:-}"
+      ;;
+    *)
+      # Doğrudan klasör adı verilmişse o klasöre geç (yoksa oluştur).
+      if [[ "$alt" == -* ]]; then
+        hata "Bilinmeyen seçenek: $alt"
+        printf "Kullanım: not klasor \"ad\"  |  not -k \"ad\"\n" >&2
+        exit 1
+      fi
+      komut_degistir "$alt"
+      ;;
+  esac
+}
+
+# ------------------------------------------------------------- düzenleme
+# N numaralı kaydı yeniden yazar. İkinci argüman verilirse yalnızca o notun
+# güncelleme damgası değişir; verilmezse mevcut damga korunur.
+not_guncelle() {
+  local no="$1"
+  if [[ "$no" =~ ^[0-9]+$ ]]; then
+    while [[ ${#no} -gt 1 && "$no" == 0* ]]; do no="${no#0}"; done
+    [[ ${#no} -le 9 ]] || { hata "Not numarası çok büyük."; return 1; }
+    no=$((10#$no))
+  fi
+  local gnl_yeni="${2-}"
+  # $no, yukle'den sonraki dizilerle uyumlu olmalı.
+  local gecici i gnl
+  gecici=$(mktemp "${DOSYA}.tmp.XXXXXX")
+  for ((i = 1; i <= TOPLAM; i++)); do
+    gnl="${A_GNL[$i]}"
+    if ((i == no)) && [[ -n "$gnl_yeni" ]]; then
+      gnl="$gnl_yeni"
+      A_GNL[$i]="$gnl_yeni"
+    fi
+    kayit_uret "${A_OLC[$i]}" "$gnl" \
+      "${A_SBT[$i]}" "${A_ETK[$i]}" "${A_BAS[$i]}" "${A_GOV[$i]}" >>"$gecici"
+  done
+  mv "$gecici" "$DOSYA"
+}
+
+komut_duzenle() {
+  local no="$1"
+  if [[ "$no" =~ ^[0-9]+$ ]]; then
+    while [[ ${#no} -gt 1 && "$no" == 0* ]]; do no="${no#0}"; done
+    [[ ${#no} -le 9 ]] || { hata "Not numarası çok büyük."; return 1; }
+    no=$((10#$no))
+  fi
+  shift || true
+  local editor=0 bas_set=0 etk_set=0 bas_arg="" etk_arg=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      -E | --editor) editor=1; shift ;;
+      -b | --baslik | -e | --etiket)
+        [[ $# -ge 2 ]] || { hata "$1 için değer gerekli."; return 1; }
+        if [[ "$1" == -b || "$1" == --baslik ]]; then bas_set=1; bas_arg="$2"
+        else etk_set=1; etk_arg="$2"; fi
+        shift 2 ;;
+      --baslik=*) bas_set=1; bas_arg="${1#*=}"; shift ;;
+      --etiket=*) etk_set=1; etk_arg="${1#*=}"; shift ;;
+      *) hata "Bilinmeyen düzenleme seçeneği: $1"; return 1 ;;
+    esac
+  done
+  not_numarasini_dogrula "$no" || return 1
+  yukle
+  local once
+  once=$(kayit_satiri "$no")
+  printf "${K}#%s mevcut hâli:${R}\n" "$no"
+  kart "$no"
+
+  local yeni_bas yeni_etk yeni_gov
+  yeni_bas="${A_BAS[$no]}"
+  yeni_etk="${A_ETK[$no]}"
+  yeni_gov="${A_GOV[$no]}"
+  local eski_bas="$yeni_bas" eski_etk="$yeni_etk" eski_gov="$yeni_gov"
+
+  # Boru / here-doc: yalnızca gövde değiştirilir (pano yapıştırmak için).
+  if ((editor)); then
+    yeni_gov=$(editor_ile_oku "$yeni_gov") || return 1
+  elif [[ ! -t 0 ]]; then
+    local _girdi
+    _girdi=$(cat)
+    if [[ -z "$_girdi" ]]; then
+      if ((!bas_set && !etk_set)); then
+        bilgi "#$no: boş girdi, gövde değişmedi."
+        return 0
+      fi
+    else
+      yeni_gov="$_girdi"
+    fi
+  else
+    if ((!bas_set && !etk_set)); then
+      oku yeni_bas "$P_BASLIK_D" "$yeni_bas"
+      oku yeni_etk "$P_ETIKET_D" "$yeni_etk"
+      yeni_etk=$(etiket_normalize "$yeni_etk")
+      yeni_gov=$(terminal_ile_oku "$yeni_gov") || return 1
+    fi
+  fi
+
+  ((bas_set)) && yeni_bas="$bas_arg"
+  ((etk_set)) && yeni_etk=$(etiket_normalize "$etk_arg")
+
+  if [[ "$yeni_bas" == "$eski_bas" && "$yeni_etk" == "$eski_etk" && "$yeni_gov" == "$eski_gov" ]]; then
+    bilgi "#$no değişmedi."
+    return 0
+  fi
+
+  if ! kilitle_ve_dogrula "$no" "$once"; then
+    # Yazılan metin kaybolmasın.
+    local kurtarilan
+    kurtarilan=$(mktemp "$GECMIS_DIZIN/kaydedilemeyen-XXXXXX") || return 1
+    printf '%s\n' "$yeni_gov" >"$kurtarilan"
+    bilgi "Yazdığın metin saklandı: $kurtarilan"
+    return 1
+  fi
+  A_BAS[$no]="$yeni_bas"
+  A_ETK[$no]="$yeni_etk"
+  A_GOV[$no]="$yeni_gov"
+  not_guncelle "$no" "$(zaman_damgasi) $(saat_damgasi)"
+  kilidi_ac
+  basari "#$no güncellendi."
+}
+
+# ------------------------------------------------------------- silme
+komut_sil() {
+  local no="$1"
+  if [[ "$no" =~ ^[0-9]+$ ]]; then
+    while [[ ${#no} -gt 1 && "$no" == 0* ]]; do no="${no#0}"; done
+    [[ ${#no} -le 9 ]] || { hata "Not numarası çok büyük."; return 1; }
+    no=$((10#$no))
+  fi
+  not_numarasini_dogrula "$no" || return 1
+  yukle
+  local once
+  once=$(kayit_satiri "$no")
+  printf "${K}#%s silinecek:${R} %s\n" "$no" "$(guvenli "${A_BAS[$no]}")"
+  if ! onay "Onaylıyor musun?"; then
+    printf "${DIM}İptal edildi.${R}\n"
+    return 0
+  fi
+  kilitle_ve_dogrula "$no" "$once" || return 1
+  # sed yerine dizilerden yeniden yaz: boş/eksik satırlar numarayı kaydırmasın.
+  local gecici i
+  gecici=$(mktemp "${DOSYA}.tmp.XXXXXX")
+  for ((i = 1; i <= TOPLAM; i++)); do
+    ((i == no)) && continue
+    kayit_uret "${A_OLC[$i]}" "${A_GNL[$i]}" \
+      "${A_SBT[$i]}" "${A_ETK[$i]}" "${A_BAS[$i]}" "${A_GOV[$i]}" >>"$gecici"
+  done
+  mv "$gecici" "$DOSYA"
+  kilidi_ac
+  basari "#$no silindi."
+}
+
+# ------------------------------------------------------------- sabitle
+komut_sabitle() {
+  local no="$1"
+  if [[ "$no" =~ ^[0-9]+$ ]]; then
+    while [[ ${#no} -gt 1 && "$no" == 0* ]]; do no="${no#0}"; done
+    [[ ${#no} -le 9 ]] || { hata "Not numarası çok büyük."; return 1; }
+    no=$((10#$no))
+  fi
+  not_numarasini_dogrula "$no" || return 1
+  kilitle
+  yukle
+  if [[ "${A_SBT[$no]:-0}" == "1" ]]; then
+    A_SBT[$no]="0"
+    not_guncelle "$no"
+    basari "#$no sabitlemesi kaldırıldı."
+  else
+    A_SBT[$no]="1"
+    not_guncelle "$no"
+    basari "#$no sabitlendi ★"
+  fi
+  kilidi_ac
+}
+
+# ------------------------------------------------------------- etiketler
+komut_etiket() {
+  yukle
+  if ((TOPLAM == 0)); then
+    printf "${DIM}  Henüz not yok.${R}\n"
+    return 0
+  fi
+  declare -A sayac=()
+  local i e
+  for ((i = 1; i <= TOPLAM; i++)); do
+    [[ -z "${A_ETK[$i]}" ]] && continue
+    local -a etkler
+    IFS=',' read -ra etkler <<<"${A_ETK[$i]}"
+    for e in "${etkler[@]}"; do
+      [[ -n "$e" ]] && sayac["$e"]=$(((${sayac["$e"]:-0}) + 1))
+    done
+  done
+  if ((${#sayac[@]} == 0)); then
+    printf "${DIM}  Hiç etiket yok.${R}\n"
+    return 0
+  fi
+  bolum "ETİKETLER"
+  local anahtar
+  while IFS= read -r anahtar; do
+    printf "  ${MOR}"
+    pad_gorunur "#$(guvenli "$anahtar")" 22
+    printf "${R} ${DIM}%d not${R}\n" "${sayac["$anahtar"]}"
+  done < <(printf '%s\n' "${!sayac[@]}" | sort)
+  printf "\n"
+}
+
+# ------------------------------------------------------------- istatistik
+komut_istatistik() {
+  yukle
+  bolum "İSTATİSTİK"
+  local sabit=0 govdeli=0 etiketli=0
+  local i
+  for ((i = 1; i <= TOPLAM; i++)); do
+    [[ "${A_SBT[$i]:-0}" == "1" ]] && sabit=$((sabit + 1)) || true
+    [[ -n "${A_GOV[$i]}" ]] && govdeli=$((govdeli + 1)) || true
+    [[ -n "${A_ETK[$i]}" ]] && etiketli=$((etiketli + 1)) || true
+  done
+  printf "  ${K}Toplam not    :${R} %d\n" "$TOPLAM"
+  printf "  ${K}Klasör        :${R} %s\n" "$AKTIF_KLASOR"
+  printf "  ${K}Sabitlenmiş   :${R} %d\n" "$sabit"
+  printf "  ${K}Gövdeli       :${R} %d\n" "$govdeli"
+  printf "  ${K}Etiketli      :${R} %d\n" "$etiketli"
+  printf "  ${K}Zaman damgaları:${R}\n"
+  if ((TOPLAM > 0)); then
+    printf "    ${DIM}ilk : %s${R}\n" "${A_OLC[1]}"
+    printf "    ${DIM}son : %s${R}\n" "${A_OLC[$TOPLAM]}"
+  fi
+  printf "  ${K}Depo          :${R} %s\n\n" "$DOSYA"
+}
+# ------------------------------------------------------------- dışa/içe
+komut_disa() {
+  local hedef="${1:-}"
+  yukle
+  if ((TOPLAM == 0)); then
+    hata "Dışa aktarılacak not yok."
+    exit 1
+  fi
+  local ts
+  ts=$(date +%Y%m%d-%H%M%S)
+  [[ -z "$hedef" ]] && hedef="$HOME/notlar-${AKTIF_KLASOR// /-}-$ts.md"
+  {
+    printf '# Notlar — %s\n\n' "$AKTIF_KLASOR"
+    printf '> Dışa aktarma: %s\n\n' "$(zaman_damgasi) $(saat_damgasi)"
+    local i
+    for ((i = 1; i <= TOPLAM; i++)); do
+      printf '## %d) %s %s\n\n' "$i" "$([[ ${A_SBT[$i]:-0} == 1 ]] && printf '★')" "${A_BAS[$i]}"
+      if [[ -n "${A_ETK[$i]}" ]]; then
+        local e
+        local -a etkler
+        IFS=',' read -ra etkler <<<"${A_ETK[$i]}"
+        for e in "${etkler[@]}"; do [[ -n "$e" ]] && printf '`#%s` ' "$e"; done
+        printf '\n\n'
+      fi
+      if [[ -n "${A_GOV[$i]}" ]]; then
+        printf '%s\n\n' "${A_GOV[$i]}"
+      fi
+      printf '_%s_ | _%s_\n\n---\n\n' "oluşturma: ${A_OLC[$i]}" "güncelleme: ${A_GNL[$i]}"
+    done
+  } >"$hedef"
+  basari "Dışa aktarıldı: $hedef"
+}
+
+komut_iceri() {
+  local kaynak="${1:-}"
+  [[ -n "$kaynak" && -f "$kaynak" ]] || {
+    hata "Geçerli bir dosya gerekli."
+    exit 1
+  }
+  # 'not disa' biçimini geri okur.
+  depoyu_hazirla
+  local baslik="" etiket="" govde="" olc="" gnl=""
+  local eklenen=0 satir mod="bekle" sbt=0 govde_basladi=0
+  while IFS= read -r satir || [[ -n "$satir" ]]; do
+    if [[ "$satir" =~ ^##\ ([0-9]+)\)\ (.*)$ ]]; then
+      # önceki notu yaz (dışa aktarımın ayırıcı boş satırını kırp)
+      govde="${govde%$'\n'}"
+      if [[ -n "$baslik" ]]; then
+        satir_yaz "${olc:-$(zaman_damgasi) $(saat_damgasi)}" "${gnl:-${olc:-$(zaman_damgasi) $(saat_damgasi)}}" "$sbt" "$etiket" "$baslik" "$govde"
+        eklenen=$((eklenen + 1))
+      fi
+      baslik="${BASH_REMATCH[2]}"
+      if [[ "$baslik" == *★* ]]; then sbt=1; else sbt=0; fi
+      baslik="${baslik#★ }"
+      baslik="${baslik#★}"
+      baslik="${baslik# }"
+      etiket=""
+      govde=""
+      olc=""
+      gnl=""
+      mod="govde"
+      govde_basladi=0
+    elif [[ "$satir" =~ ^\`#([^\`]+)\` ]]; then
+      local tumu="$satir" parca
+      while [[ "$tumu" =~ ^\`#([^\`]+)\`[[:space:]]*(.*)$ ]]; do
+        parca="${BASH_REMATCH[1]}"
+        tumu="${BASH_REMATCH[2]}"
+        if [[ -z "$etiket" ]]; then etiket="$parca"; else etiket+=",$parca"; fi
+      done
+    elif [[ "$satir" =~ ^_\ ?oluşturma:\ (.*)\ ?_\ \|\ _güncelleme:\ (.*)_$ ]]; then
+      olc="${BASH_REMATCH[1]}"
+      gnl="${BASH_REMATCH[2]}"
+      mod="bekle"
+    elif [[ "$satir" == "---" ]]; then
+      mod="bekle"
+    elif [[ "$mod" == "govde" && "$satir" != "# Notlar"* ]]; then
+      # Gövde içindeki boş satırlar da korunur; başlıktan sonraki ilk boşluk atlanır.
+      if ((govde_basladi)); then
+        govde+=$'\n'"$satir"
+      elif [[ -n "$satir" ]]; then
+        govde="$satir"
+        govde_basladi=1
+      fi
+    fi
+  done <"$kaynak"
+  govde="${govde%$'\n'}"
+  if [[ -n "$baslik" ]]; then
+    satir_yaz "${olc:-$(zaman_damgasi) $(saat_damgasi)}" "${gnl:-${olc:-$(zaman_damgasi) $(saat_damgasi)}}" "$sbt" "$etiket" "$baslik" "$govde"
+    eklenen=$((eklenen + 1))
+  fi
+  basari "$eklenen not içe aktarıldı."
+}
+
+# ------------------------------------------------------------- temizle
+komut_temizle() {
+  if [[ ! -s "$DOSYA" ]]; then
+    hata "Zaten kayıtlı not yok."
+    exit 1
+  fi
+  local t
+  t=$(toplam_not)
+  if ! onay "${KIRMIZI}${K}'$AKTIF_KLASOR' klasöründeki tüm notlar ($t adet) silinecek.${R} Emin misin?"; then
+    printf "${DIM}İptal edildi.${R}\n"
+    return 0
+  fi
+  # Tek adımda taşı: yedek alınamazsa notlar yerinde kalır.
+  mkdir -p "$GECMIS_DIZIN"
+  kilitle
+  if ! mv "$DOSYA" "$GECMIS_DIZIN/notlar-${AKTIF_KLASOR// /-}-$(date +%Y%m%d-%H%M%S).tsv"; then
+    kilidi_ac
+    hata "Yedek alınamadı; notlar silinmedi."
+    return 1
+  fi
+  kilidi_ac
+  basari "Bu klasördeki tüm notlar silindi (yedek: $GECMIS_DIZIN)."
+}
+
+# ------------------------------------------------------------- menü
+menu_yardim_satiri() {
+  printf "  ${BG_KOYU}${BEYAZ} e ${R} ekle   ${BG_KOYU}${BEYAZ} g ${R} göster   ${BG_KOYU}${BEYAZ} d ${R} düzenle   ${BG_KOYU}${BEYAZ} s ${R} sil   ${BG_KOYU}${BEYAZ} p ${R} sabitle   ${BG_KOYU}${BEYAZ} a ${R} ara   ${BG_KOYU}${BEYAZ} k ${R} klasör   ${BG_KOYU}${BEYAZ} l ${R} listele   ${BG_KOYU}${BEYAZ} q ${R} çık\n"
+}
+
+komut_menu() {
+  while true; do
+    printf '\e[2J\e[H' 2>/dev/null || true
+    yukle
+    banner
+    if ((TOPLAM == 0)); then
+      printf "${DIM}  Not yok.${R}\n"
+    else
+      # menüde kartları kısa tutmak için sadece başlık listesi
+      local i pin
+      for ((i = 1; i <= TOPLAM; i++)); do
+        if [[ "${A_SBT[$i]:-0}" == "1" ]]; then pin="${SARI}★${R}"; else pin=" "; fi
+        local etk=""
+        [[ -n "${A_ETK[$i]}" ]] && etk=" ${MOR}($(guvenli "${A_ETK[$i]}"))${R}"
+        printf "  ${TURKUAZ}${K}%2d)${R} %s ${BEYAZ}%s${R}%s\n" "$i" "$pin" "$(guvenli "${A_BAS[$i]}")" "$etk"
+      done
+    fi
+    printf "\n"
+    menu_yardim_satiri
+    local secim
+    if ! IFS= read -r -e -p "$P_SECIM" secim; then
+      printf '\n'
+      break
+    fi
+    case "$secim" in
+      q | Q | ç | Ç | quit | çık)
+        break
+        ;;
+      l | L)
+        printf '\e[2J\e[H' 2>/dev/null || true
+        komut_liste
+        duraklat
+        ;;
+      k | K)
+        printf '\e[2J\e[H' 2>/dev/null || true
+        komut_klasor_liste
+        local kad
+        oku kad "$P_KLASOR"
+        if [[ -n "$kad" ]]; then
+          if [[ "$kad" == +* ]]; then
+            local yeni="${kad#+}"
+            if klasor_adi_gecerli "$yeni"; then
+              if klasor_var "$yeni"; then
+                hata "'$yeni' klasörü zaten var."
+              else
+                mkdir -p "$(klasor_yolu "$yeni")"
+                bilgi "'$yeni' klasörü oluşturuldu."
+                klasor_sec "$yeni" || true
+              fi
+            fi
+          else
+            komut_degistir "$kad" || true
+          fi
+        fi
+        duraklat
+        ;;
+      e | E)
+        # Alt kabuk: iptal veya hata menüyü kapatmasın.
+        (komut_ekle) || true
+        duraklat
+        ;;
+      a | A)
+        local kelime
+        oku kelime "$P_ARA"
+        if [[ -n "$kelime" ]]; then
+          printf '\e[2J\e[H' 2>/dev/null || true
+          komut_ara "$kelime"
+          duraklat
+        fi
+        ;;
+      g | G | d | D | s | S | p | P)
+        local no
+        oku no "$P_NO"
+        [[ -z "$no" ]] && continue
+        case "$secim" in
+          g | G)
+            printf '\e[2J\e[H' 2>/dev/null || true
+            komut_goster "$no" || true
+            ;;
+          d | D) komut_duzenle "$no" || true ;;
+          s | S) komut_sil "$no" || true ;;
+          p | P) komut_sabitle "$no" || true ;;
+        esac
+        duraklat
+        ;;
+      *)
+        ;;
+    esac
+  done
+}
+
+# ------------------------------------------------------------- yardım
+yardim() {
+  local satir flag_re='^(.*)(\(-[^)]*\))(.*)$'
+  # Renkler printf ile eklenir; yardım metnindeki $... örnekleri aynen kalır.
+  while IFS= read -r satir; do
+    case "$satir" in
+      '  '*'§'*)
+        local sol="${satir%%§*}" sag="${satir#*§}" on son bayrak
+        printf '%s' "$TURKUAZ"
+        if [[ "$sol" =~ $flag_re ]]; then
+          on="${BASH_REMATCH[1]}"; bayrak="${BASH_REMATCH[2]}"; son="${BASH_REMATCH[3]}"
+          printf '%s%s%s%s%s%s' "$on" "$SARI" "$bayrak" "$TURKUAZ" "$son" "$R"
+        else printf '%s%s' "$sol" "$R"; fi
+        printf '%*s %s\n' "$((30-${#sol}))" '' "$sag" ;;
+      'not — '*)
+        printf '%s%snot%s — terminal için renkli not alma aracı\n' "$MOR" "$K" "$R"
+        printf '%s──────────────────────────────────────────────────────────────────%s\n' "$MOR" "$R" ;;
+      'Kullanım:'*)
+        printf '%s%sKullanım:%s %snot KOMUT [SEÇENEKLER] [ARGÜMANLAR]%s\n' "$K" "$BEYAZ" "$R" "$TURKUAZ" "$R" ;;
+      'Komutlar:'|'Ekleme ve düzenleme seçenekleri:'|'Örnekler:')
+        printf '%s%s%s%s\n' "$K" "$BEYAZ" "$satir" "$R" ;;
+      'Terminal düzenleme (Python 3):'*)
+        printf '%s%sTerminal düzenleme (Python 3):%s oklar, Home/End, PgUp/PgDn, Delete;\n' "$K" "$BEYAZ" "$R" ;;
+      '  Enter: yeni satır;'*)
+        printf '  Enter: yeni satır; %sCtrl+S%s: kaydet; %sCtrl+Q%s: tüm değişiklikleri iptal.\n' "$SARI" "$R" "$SARI" "$R" ;;
+      '  not '*|'  wl-paste '*|'  xclip '* ) printf '%s%s%s\n' "$TURKUAZ" "$satir" "$R" ;;
+      '  -'*)
+        if [[ "$satir" =~ ^(\ \ [^[:space:]].*)(\ \ +)([^[:space:]].*)$ ]]; then
+          printf '%s%s%s%s%s\n' "$SARI" "${BASH_REMATCH[1]}" "$R" "${BASH_REMATCH[2]}" "${BASH_REMATCH[3]}"
+        else printf '%s%s%s\n' "$SARI" "$satir" "$R"; fi ;;
+      *)
+        if [[ "$satir" =~ ^(\ \ [^[:space:]].*[^[:space:]])(\ \ +)(-[a-zA-Z])(\ \ +)(.*)$ ]]; then
+          printf '%s%s%s%s%s%s%s%s%s\n' "$TURKUAZ" "${BASH_REMATCH[1]}" "$R" "${BASH_REMATCH[2]}" "$SARI" "${BASH_REMATCH[3]}" "$R" "${BASH_REMATCH[4]}" "${BASH_REMATCH[5]}"
+        elif [[ "$satir" =~ ^(\ \ [^[:space:]].*[^[:space:]])(\ \ +)(.*)$ ]]; then
+          printf '%s%s%s%s%s\n' "$TURKUAZ" "${BASH_REMATCH[1]}" "$R" "${BASH_REMATCH[2]}" "${BASH_REMATCH[3]}"
+        else printf '%s\n' "$satir"; fi ;;
+    esac
+  done <<'HELP'
+not — terminal notları
+Kullanım: not KOMUT [SEÇENEKLER] [ARGÜMANLAR]
+
+Komutlar:
+  notlar (-n)§Notları listele (komutsuz da çalışır)
+  ekle (-a) [gövde...]§Yeni not ekle
+  goster (-g) N§Notu göster
+  duzenle (-d) N§Mevcut metni düzenle
+  sil (-s) N§Onayla ve sil
+  ara (-f) "metin"§Notlarda ara
+  sabitle (-p) N§Sabitlemeyi aç/kapat
+  etiket (-t)§Etiket özeti
+  istatistik (-i)§Depo ve istatistikler
+  klasor (-k) [ad/NO]§Klasörleri listele / klasör değiştir
+  klasor ekle ad§Klasör oluştur
+  klasor sil ad§Klasörü yedekleyerek sil
+  disa [dosya.md]§Markdown dışa aktar
+  iceri dosya.md§Markdown'dan içe ekle
+  menu (-m)§Etkileşimli menü
+  temizle§Klasörü onayla ve yedekleyerek boşalt
+  yardim (-h, --help)§Bu yardım
+
+Ekleme ve düzenleme seçenekleri:
+  -b, --baslik METİN     Başlık (--baslik=METİN de geçerli)
+  -e, --etiket a,b       Etiketler; boş değer etiketleri temizler
+  -E, --editor          Gövdeyi dış editörde aç: VISUAL, sonra EDITOR
+                        Editör seçenekleri boşlukla ayrılır (örn. 'code -w');
+                        karmaşık/boşluklu yollar için bir sarmalayıcı kullanın.
+  --                    ekle: ardından gelen her argüman gövde sayılır
+
+Terminal düzenleme (Python 3): oklar, Home/End, PgUp/PgDn, Delete;
+  Enter: yeni satır; Ctrl+S: kaydet; Ctrl+Q: tüm değişiklikleri iptal.
+  Uzun satırlar ekran genişliğine sarılır; kayıt içine satır sonu eklenmez.
+  duzenle -b/-e ile yalnız belirtilen alanları değiştirebilirsiniz.
+
+Örnekler:
+  not ekle -b "Toplantı" -e iş "İlk satır" "İkinci satır"
+  not duzenle 2 -E
+  not klasor
+  not -k 2
+  not duzenle 2 -e "iş,acil"
+  not ekle -- "- ile başlayan metin"
+  wl-paste | not ekle -b "Panodan"
+  wl-paste | not duzenle 2
+  xclip -o -selection clipboard | not ekle    (X11)
+
+Klasör seçimi: not -k 2 veya not klasor 2.
+  Sayısal klasör adı için: not -k =123 (adı: 123).
+HELP
+}
+
+# ------------------------------------------------------------- argümanlar
+komut="${1:-}"
+[[ $# -gt 0 ]] && shift || true
+
+# Yardım depoyu oluşturmamalı veya eski veriyi taşımamalı.
+case "$komut" in yardim|help|-h|--help) yardim; exit 0 ;; esac
+if [[ $# -eq 1 && ( "$1" == --help || "$1" == -h ) ]]; then yardim; exit 0; fi
+# Tek argüman alan komutlarda fazlalıkları sessizce yutma.
+case "$komut" in
+ goster|göster|show|view|g|-g|--show|--goster|sil|del|delete|rm|s|-s|--delete|--del|--sil|ara|search|find|a|-f|--find|--search|--ara|sabitle|pin|p|-p|--pin|--sabitle|disa|dışa|export|--export|--disa|iceri|içeri|import|--import|--iceri|--change|--degistir|change|degistir|-k|--klasor|--folder)
+   [[ $# -le 1 ]] || { hata "Fazla argüman. Bkz. not --help"; exit 1; } ;;
+ ""|notlar|notes|-n|--notlar|--notes|etiket|etiketler|tags|tag|t|-t|--tags|--etiket|istatistik|stats|stat|info|i|-i|--stats|menu|m|-m|--menu|temizle|clear|sil-tumu|--clear|--temizle)
+   [[ $# -eq 0 ]] || { hata "Bu komut argüman almaz."; exit 1; } ;;
+esac
+command -v awk >/dev/null || { hata "awk gerekli (paket: gawk)."; exit 1; }
+depoyu_hazirla
+
+case "$komut" in
+  "" | notlar | notes | -n | --notlar | --notes) komut_liste ;;
+  liste | list | ls | l | -l | --list | --liste) komut_list "$@" ;;
+  --change | --degistir | change | degistir) komut_degistir "${1:-}" ;;
+  -k | --klasor | --folder)
+    if [[ $# -gt 0 ]]; then komut_degistir "${1:-}"; else komut_klasor_liste; fi
+    ;;
+  klasor | klasör | klasorler | klasörler | folder | folders | k) komut_klasor "$@" ;;
+  ekle | add | yeni | new | -a | --add | --ekle) komut_ekle "$@" ;;
+  goster | göster | show | view | g | -g | --show | --goster) komut_goster "${1:-}" ;;
+  duzenle | düzenle | edit | d | -d | --edit | --duzenle) komut_duzenle "${1:-}" "${@:2}" ;;
+  sil | del | delete | rm | s | -s | --delete | --del | --sil) komut_sil "${1:-}" ;;
+  ara | search | find | a | -f | --find | --search | --ara) komut_ara "${1:-}" ;;
+  sabitle | pin | p | -p | --pin | --sabitle) komut_sabitle "${1:-}" ;;
+  etiket | etiketler | tags | tag | t | -t | --tags | --etiket) komut_etiket ;;
+  istatistik | stats | stat | info | i | -i | --stats) komut_istatistik ;;
+  disa | dışa | export | --export | --disa) komut_disa "${1:-}" ;;
+  iceri | içeri | import | --import | --iceri) komut_iceri "${1:-}" ;;
+  menu | m | -m | --menu) komut_menu ;;
+  temizle | clear | sil-tumu | --clear | --temizle) komut_temizle ;;
+  yardim | help | -h | --help) yardim ;;
+  *)
+    hata "Bilinmeyen komut: $komut"
+    printf '\n' >&2
+    yardim >&2
+    exit 1
+    ;;
+esac

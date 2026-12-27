@@ -1,0 +1,644 @@
+#!/usr/bin/env bash
+
+set -Eeuo pipefail
+
+# LinuxServer Webtop (Ubuntu + KDE) konteyneri icin yonetim wrapper'i.
+# Farkli bir konteyner adi kullanmak icin:
+#   KUBUNTU_CONTAINER=benim-konteynerim kubuntu-webtop status
+
+readonly CONTAINER_NAME="${KUBUNTU_CONTAINER:-ubuntu-kde}"
+readonly READY_TIMEOUT="${KUBUNTU_READY_TIMEOUT:-30}"
+
+if [[ -t 1 && -z ${NO_COLOR:-} ]]; then
+    readonly RED=$'\033[0;31m'
+    readonly GREEN=$'\033[0;32m'
+    readonly YELLOW=$'\033[0;33m'
+    readonly BLUE=$'\033[0;34m'
+    readonly BOLD=$'\033[1m'
+    readonly RESET=$'\033[0m'
+else
+    readonly RED='' GREEN='' YELLOW='' BLUE='' BOLD='' RESET=''
+fi
+
+DOCKER_CMD=()
+COMPOSE_CMD=()
+COMPOSE_SERVICE=''
+
+info() { printf '%s[bilgi]%s %s\n' "$BLUE" "$RESET" "$*"; }
+ok()   { printf '%s[tamam]%s %s\n' "$GREEN" "$RESET" "$*"; }
+warn() { printf '%s[uyari]%s %s\n' "$YELLOW" "$RESET" "$*" >&2; }
+
+die() {
+    printf '%s[hata]%s %s\n' "$RED" "$RESET" "$*" >&2
+    exit 1
+}
+
+on_error() {
+    local exit_code=$?
+    local line_number=$1
+    local failed_command=$2
+
+    printf '%s[hata]%s Beklenmeyen hata (kod: %d, satir: %s): %s\n' \
+        "$RED" "$RESET" "$exit_code" "$line_number" "$failed_command" >&2
+    exit "$exit_code"
+}
+
+on_signal() {
+    local signal_name=$1
+    local exit_code=$2
+
+    warn "$signal_name sinyali alindi; islem sonlandiriliyor."
+    exit "$exit_code"
+}
+
+usage() {
+    cat <<'EOF'
+Kubuntu Webtop yoneticisi
+
+Kullanim:
+  kubuntu-webtop [komut] [secenek]
+
+Komutlar:
+  open                Konteyneri baslatir ve tarayicida acar (varsayilan)
+  start               Konteyneri arka planda baslatir
+  stop                Konteyneri duzgun bicimde durdurur
+  restart             Konteyneri yeniden baslatir
+  update              Image'i gunceller; Compose kurulumunu yeniden olusturur
+  update --pull-only  Yalnizca yeni image'i indirir, konteyneri degistirmez
+  remove [-y|--yes]   Konteyneri durdurup siler; image ve volume'lari korur
+  status              Calisma durumunu ve portlari gosterir
+  ports               Yayinlanan Docker portlarini gosterir
+  logs [satir]        Son loglari gosterir (varsayilan: 100)
+  follow              Loglari canli izler; cikmak icin Ctrl+C
+  shell               Konteyner icinde Bash veya sh terminali acar
+  permissions         Docker'i sudo parolasi olmadan kullanmak icin kurulumu yapar
+  help                Bu yardim metnini gosterir
+
+Ornekler:
+  kubuntu-webtop
+  kubuntu-webtop start
+  kubuntu-webtop status
+  kubuntu-webtop logs 200
+  kubuntu-webtop shell
+  kubuntu-webtop stop
+  kubuntu-webtop update
+  kubuntu-webtop update --pull-only
+  kubuntu-webtop remove
+  kubuntu-webtop remove --yes
+
+Konteyner adini gecici degistirme:
+  KUBUNTU_CONTAINER=ubuntu-kde kubuntu-webtop open
+
+Hazirlik bekleme suresini degistirme (saniye):
+  KUBUNTU_READY_TIMEOUT=60 kubuntu-webtop open
+
+Not:
+  Bu arac mevcut "ubuntu-kde" konteynerini yonetir; yeni konteyner olusturmaz.
+EOF
+}
+
+require_command() {
+    command -v "$1" >/dev/null 2>&1 || die "Gerekli komut bulunamadi: $1"
+}
+
+require_no_args() {
+    local action=$1
+    shift
+    (($# == 0)) || die "'$action' komutu ek arguman kabul etmez."
+}
+
+validate_configuration() {
+    [[ -n $CONTAINER_NAME ]] || die "Konteyner adi bos olamaz."
+    [[ $READY_TIMEOUT =~ ^[1-9][0-9]*$ ]] || \
+        die "KUBUNTU_READY_TIMEOUT pozitif bir tam sayi olmalidir."
+}
+
+resolve_docker() {
+    require_command docker
+
+    if docker info >/dev/null 2>&1; then
+        DOCKER_CMD=(docker)
+        return 0
+    fi
+
+    if ((EUID == 0)); then
+        die "Docker servisine root olarak da erisilemiyor. Servisi denetleyin (systemd: 'systemctl status docker')."
+    fi
+
+    if ! command -v sudo >/dev/null 2>&1; then
+        die "Docker'a erisilemiyor ve sudo bulunamadi. Docker servisi ile soket izinlerini denetleyin."
+    fi
+
+    warn "Docker soketine kullanici yetkisi yok veya servis erisilemiyor; sudo ile denenecek."
+    warn "Kalici kullanici yetkisi icin: kubuntu-webtop permissions"
+
+    if sudo docker info >/dev/null; then
+        DOCKER_CMD=(sudo docker)
+        return 0
+    fi
+
+    die "sudo ile de Docker'a erisilemedi. Docker servisinin calistigini denetleyin."
+}
+
+docker_run() {
+    "${DOCKER_CMD[@]}" "$@"
+}
+
+container_exists() {
+    docker_run container inspect "$CONTAINER_NAME" >/dev/null 2>&1
+}
+
+require_container() {
+    container_exists || \
+        die "'$CONTAINER_NAME' adli konteyner bulunamadi. 'docker ps -a' ile adi denetleyin."
+}
+
+is_running() {
+    local running
+    running=$(docker_run inspect --format '{{.State.Running}}' \
+        "$CONTAINER_NAME" 2>/dev/null || true)
+    [[ $running == "true" ]]
+}
+
+start_container() {
+    require_container
+
+    if is_running; then
+        ok "'$CONTAINER_NAME' zaten calisiyor."
+        return 0
+    fi
+
+    info "'$CONTAINER_NAME' baslatiliyor..."
+    if ! docker_run start "$CONTAINER_NAME" >/dev/null; then
+        die "Konteyner baslatilamadi. Ayrinti icin: kubuntu-webtop logs 100"
+    fi
+
+    ok "Konteyner baslatildi."
+}
+
+stop_container() {
+    require_container
+
+    if ! is_running; then
+        ok "'$CONTAINER_NAME' zaten durmus durumda."
+        return 0
+    fi
+
+    info "'$CONTAINER_NAME' durduruluyor..."
+    if ! docker_run stop --time 10 "$CONTAINER_NAME" >/dev/null; then
+        die "Konteyner 10 saniye icinde duzgun bicimde durdurulamadi."
+    fi
+
+    ok "Konteyner durduruldu."
+}
+
+confirm_removal() {
+    if [[ ! -t 0 ]]; then
+        die "Etkilesimli onay alinamiyor. Onayi atlamak icin 'remove --yes' kullanin."
+    fi
+
+    warn "'$CONTAINER_NAME' konteyneri ve yazilabilir katmani kalici olarak silinecek."
+    warn "Docker image'i ile haricen bagli volume'lar silinmeyecek."
+    printf "Devam edilsin mi? [e/H]: " >&2
+
+    local reply
+    if ! IFS= read -r reply; then
+        die "Onay okunamadi; silme islemi iptal edildi."
+    fi
+
+    case "${reply,,}" in
+        e|evet|y|yes)
+            return 0
+            ;;
+        *)
+            info "Silme islemi iptal edildi."
+            return 1
+            ;;
+    esac
+}
+
+remove_container() {
+    local assume_yes=0
+
+    case "${1:-}" in
+        '') ;;
+        -y|--yes) assume_yes=1 ;;
+        *) die "Kullanim: kubuntu-webtop remove [-y|--yes]" ;;
+    esac
+
+    (($# <= 1)) || die "Kullanim: kubuntu-webtop remove [-y|--yes]"
+    require_container
+
+    if ((assume_yes == 0)); then
+        confirm_removal || return 0
+    fi
+
+    if is_running; then
+        info "Silmeden once '$CONTAINER_NAME' durduruluyor..."
+        if ! docker_run stop --time 10 "$CONTAINER_NAME" >/dev/null; then
+            die "Konteyner durdurulamadi; silme islemi uygulanmadi."
+        fi
+    fi
+
+    # --rm ile olusturulmus bir konteyner stop sonrasinda zaten silinmis olabilir.
+    if ! container_exists; then
+        ok "Konteyner durduruldu ve otomatik olarak silindi."
+        return 0
+    fi
+
+    info "'$CONTAINER_NAME' siliniyor..."
+    if ! docker_run rm "$CONTAINER_NAME" >/dev/null; then
+        die "Konteyner silinemedi. Durumu 'docker ps -a' ile denetleyin."
+    fi
+
+    ok "Konteyner silindi. Docker image'i ve bagli volume'lar korundu."
+}
+
+web_url() {
+    local mapping='' scheme='http' host_port=''
+
+    # LinuxServer Webtop genellikle 3000/http veya 3001/https kullanir.
+    mapping=$(docker_run port "$CONTAINER_NAME" 3000/tcp 2>/dev/null |
+        head -n 1 || true)
+
+    if [[ -z $mapping ]]; then
+        mapping=$(docker_run port "$CONTAINER_NAME" 3001/tcp 2>/dev/null |
+            head -n 1 || true)
+        scheme='https'
+    fi
+
+    [[ -n $mapping ]] || return 1
+
+    host_port=${mapping##*:}
+    [[ $host_port =~ ^[0-9]+$ ]] || return 1
+    printf '%s://localhost:%s\n' "$scheme" "$host_port"
+}
+
+wait_until_ready() {
+    local url=$1
+    local attempt
+
+    if ! command -v curl >/dev/null 2>&1; then
+        warn "curl bulunamadigi icin web arayuzu dogrulanamadi; 2 saniye beklenecek."
+        sleep 2
+        return 0
+    fi
+
+    printf '%s[bilgi]%s Web arayuzu bekleniyor' "$BLUE" "$RESET"
+    for ((attempt = 1; attempt <= READY_TIMEOUT; attempt++)); do
+        if curl --insecure --silent --fail --max-time 1 \
+            "$url" >/dev/null 2>&1; then
+            printf '\n'
+            ok "Web arayuzu hazir."
+            return 0
+        fi
+
+        if ! is_running; then
+            printf '\n'
+            warn "Konteyner web arayuzu hazir olmadan durdu."
+            docker_run logs --tail 50 "$CONTAINER_NAME" 2>&1 || true
+            return 1
+        fi
+
+        printf '.'
+        sleep 1
+    done
+
+    printf '\n'
+    warn "Konteyner calisiyor ancak web arayuzu ${READY_TIMEOUT} saniyede yanit vermedi."
+    return 1
+}
+
+open_webtop() {
+    local url
+    start_container
+
+    if ! url=$(web_url); then
+        warn "Web arayuzu portu otomatik belirlenemedi."
+        docker_run port "$CONTAINER_NAME" || true
+        warn "'kubuntu-webtop ports' ciktisindaki ana makine portunu tarayicida acin."
+        return 1
+    fi
+
+    ok "Webtop adresi: $url"
+
+    if ! command -v xdg-open >/dev/null 2>&1 || \
+        [[ -z ${DISPLAY:-}${WAYLAND_DISPLAY:-} ]]; then
+        warn "Grafik oturumu veya xdg-open bulunamadi; adresi tarayicida elle acin."
+        return 0
+    fi
+
+    if ! wait_until_ready "$url"; then
+        warn "Adres yine de acilacak; yukleme tamamlaninca sayfayi yenileyin."
+    fi
+
+    nohup xdg-open "$url" >/dev/null 2>&1 &
+    ok "Tarayici acma istegi gonderildi."
+}
+
+show_status() {
+    require_container
+
+    local state health image created url
+    state=$(docker_run inspect --format '{{.State.Status}}' "$CONTAINER_NAME")
+    health=$(docker_run inspect --format \
+        '{{if .State.Health}}{{.State.Health.Status}}{{else}}tanimlanmamis{{end}}' \
+        "$CONTAINER_NAME")
+    image=$(docker_run inspect --format '{{.Config.Image}}' "$CONTAINER_NAME")
+    created=$(docker_run inspect --format '{{.Created}}' "$CONTAINER_NAME")
+
+    printf '%sKonteyner:%s %s\n' "$BOLD" "$RESET" "$CONTAINER_NAME"
+    printf '%sImage:%s     %s\n' "$BOLD" "$RESET" "$image"
+    printf '%sDurum:%s     %s\n' "$BOLD" "$RESET" "$state"
+    printf '%sSaglik:%s    %s\n' "$BOLD" "$RESET" "$health"
+    printf '%sOlusturma:%s %s\n' "$BOLD" "$RESET" "$created"
+    printf '%sPortlar:%s\n' "$BOLD" "$RESET"
+    docker_run port "$CONTAINER_NAME" 2>/dev/null || \
+        printf '  Yayinlanmis port yok.\n'
+
+    if is_running && url=$(web_url); then
+        printf '%sAdres:%s     %s\n' "$BOLD" "$RESET" "$url"
+    fi
+}
+
+show_ports() {
+    require_container
+
+    local ports
+    ports=$(docker_run port "$CONTAINER_NAME" 2>/dev/null || true)
+    if [[ -n $ports ]]; then
+        printf '%s\n' "$ports"
+    else
+        warn "Yayinlanmis Docker portu bulunamadi."
+    fi
+}
+
+show_logs() {
+    local lines=${1:-100}
+    [[ $lines =~ ^[1-9][0-9]*$ ]] || \
+        die "Log satiri pozitif bir tam sayi olmalidir."
+    require_container
+    docker_run logs --tail "$lines" "$CONTAINER_NAME"
+}
+
+follow_logs() {
+    require_container
+    info "Canli log takibi baslatildi; cikmak icin Ctrl+C kullanin."
+
+    local exit_code=0
+    docker_run logs --tail 100 --follow "$CONTAINER_NAME" || exit_code=$?
+
+    case $exit_code in
+        0|130|143) return 0 ;;
+        *) die "Canli log takibi basarisiz oldu (kod: $exit_code)." ;;
+    esac
+}
+
+open_shell() {
+    local shell_path='/bin/sh'
+    start_container
+
+    if docker_run exec "$CONTAINER_NAME" test -x /bin/bash >/dev/null 2>&1; then
+        shell_path='/bin/bash'
+    fi
+
+    info "Konteyner terminali aciliyor ($shell_path); cikmak icin 'exit' yazin."
+    docker_run exec -it "$CONTAINER_NAME" "$shell_path"
+}
+
+restart_container() {
+    require_container
+    info "'$CONTAINER_NAME' yeniden baslatiliyor..."
+    if ! docker_run restart "$CONTAINER_NAME" >/dev/null; then
+        die "Konteyner yeniden baslatilamadi."
+    fi
+    ok "Konteyner yeniden baslatildi."
+}
+
+compose_label() {
+    local label_name=$1
+    local value
+
+    value=$(docker_run inspect --format \
+        "{{ index .Config.Labels \"$label_name\" }}" \
+        "$CONTAINER_NAME" 2>/dev/null || true)
+
+    [[ $value != '<no value>' ]] || value=''
+    printf '%s\n' "$value"
+}
+
+prepare_compose_command() {
+    local project service working_dir config_files config_file
+    local -a compose_files=()
+
+    project=$(compose_label 'com.docker.compose.project')
+    service=$(compose_label 'com.docker.compose.service')
+    working_dir=$(compose_label 'com.docker.compose.project.working_dir')
+    config_files=$(compose_label 'com.docker.compose.project.config_files')
+
+    [[ -n $project && -n $service ]] || return 1
+
+    if docker_run compose version >/dev/null 2>&1; then
+        COMPOSE_CMD=("${DOCKER_CMD[@]}" compose)
+    elif command -v docker-compose >/dev/null 2>&1; then
+        if [[ ${DOCKER_CMD[0]} == 'sudo' ]]; then
+            COMPOSE_CMD=(sudo docker-compose)
+        else
+            COMPOSE_CMD=(docker-compose)
+        fi
+    else
+        die "Konteyner Compose ile olusturulmus ancak Docker Compose bulunamadi."
+    fi
+
+    if [[ -n $working_dir ]]; then
+        COMPOSE_CMD+=(--project-directory "$working_dir")
+    fi
+
+    if [[ -n $config_files ]]; then
+        IFS=',' read -r -a compose_files <<<"$config_files"
+        for config_file in "${compose_files[@]}"; do
+            [[ -n $config_file ]] && COMPOSE_CMD+=(-f "$config_file")
+        done
+    fi
+
+    COMPOSE_CMD+=(--project-name "$project")
+    COMPOSE_SERVICE=$service
+}
+
+pull_image() {
+    local image_ref=$1
+
+    info "Image indiriliyor: $image_ref"
+    if ! docker_run pull "$image_ref"; then
+        die "Image indirilemedi: $image_ref"
+    fi
+}
+
+update_container() {
+    local pull_only=0
+    local image_ref old_container_image new_local_image new_container_image
+    local was_running=0
+
+    case "${1:-}" in
+        '') ;;
+        --pull-only) pull_only=1 ;;
+        *) die "Kullanim: kubuntu-webtop update [--pull-only]" ;;
+    esac
+
+    (($# <= 1)) || die "Kullanim: kubuntu-webtop update [--pull-only]"
+    require_container
+
+    image_ref=$(docker_run inspect --format '{{.Config.Image}}' "$CONTAINER_NAME")
+    old_container_image=$(docker_run inspect --format '{{.Image}}' "$CONTAINER_NAME")
+    is_running && was_running=1
+
+    if ((pull_only == 1)); then
+        pull_image "$image_ref"
+        new_local_image=$(docker_run image inspect --format '{{.Id}}' "$image_ref")
+
+        if [[ $old_container_image == "$new_local_image" ]]; then
+            ok "Konteyner zaten indirilen image surumunu kullaniyor."
+        else
+            warn "Yeni image indirildi; --pull-only nedeniyle konteyner yeniden olusturulmadi."
+            info "Tam guncelleme icin: kubuntu-webtop update"
+        fi
+        return 0
+    fi
+
+    if ! prepare_compose_command; then
+        pull_image "$image_ref"
+        new_local_image=$(docker_run image inspect --format '{{.Id}}' "$image_ref")
+
+        if [[ $old_container_image == "$new_local_image" ]]; then
+            ok "Yeni image bulunmuyor; konteyner guncel."
+            return 0
+        fi
+
+        warn "Yeni image indirildi fakat konteyner Docker Compose ile yonetilmiyor."
+        warn "Ayar kaybini onlemek icin konteyner otomatik olarak silinmedi."
+        warn "Mevcut konteyner eski image ile calismaya devam ediyor."
+        info "Tam guncelleme icin ilk docker run komutu veya bir Compose dosyasi gereklidir."
+        return 2
+    fi
+
+    info "Compose servisi guncelleniyor: $COMPOSE_SERVICE"
+    if ! "${COMPOSE_CMD[@]}" pull "$COMPOSE_SERVICE"; then
+        die "Compose image guncellemesi basarisiz oldu. Mevcut konteyner korundu."
+    fi
+
+    if ! "${COMPOSE_CMD[@]}" up -d --no-deps "$COMPOSE_SERVICE"; then
+        die "Yeni image indirildi ancak Compose servisi yeniden olusturulamadi."
+    fi
+
+    require_container
+    new_container_image=$(docker_run inspect --format '{{.Image}}' "$CONTAINER_NAME")
+
+    if ((was_running == 0)); then
+        info "Konteynerin guncelleme oncesindeki kapali durumu geri yukleniyor..."
+        if ! "${COMPOSE_CMD[@]}" stop "$COMPOSE_SERVICE" >/dev/null; then
+            die "Guncelleme tamamlandi ancak konteyner yeniden durdurulamadi."
+        fi
+    fi
+
+    if [[ $old_container_image == "$new_container_image" ]]; then
+        ok "Konteyner zaten guncel image'i kullaniyor."
+    else
+        ok "Konteyner yeni image ile yeniden olusturuldu."
+    fi
+
+    if ((was_running == 0)); then
+        ok "Konteyner guncellendi ve onceki gibi kapali birakildi."
+    fi
+}
+
+setup_permissions() {
+    require_command docker
+    require_command sudo
+
+    if ((EUID == 0)); then
+        die "Bu komutu root olarak degil, normal kullanici hesabiyla calistirin."
+    fi
+
+    cat <<'EOF'
+Bu islem kullaniciyi "docker" grubuna ekler.
+ONEMLI: Docker grubu, sistemde root duzeyine yakin yetki saglar.
+Yalnizca guvenilir kullanici ve konteynerlerle kullanilmalidir.
+EOF
+
+    local user_name
+    user_name=$(id -un)
+    sudo groupadd --force docker
+    sudo usermod --append --groups docker "$user_name"
+
+    ok "'$user_name' kullanicisi docker grubuna eklendi."
+    warn "Yetkinin etkinlesmesi icin oturumu kapatip yeniden acin."
+    info "Ardindan 'docker ps' ve 'kubuntu-webtop status' komutlarini deneyin."
+}
+
+main() {
+    validate_configuration
+
+    local action=${1:-open}
+    (($# == 0)) || shift
+
+    case "$action" in
+        help|-h|--help)
+            require_no_args "$action" "$@"
+            usage
+            ;;
+        permissions)
+            require_no_args "$action" "$@"
+            setup_permissions
+            ;;
+        open|start|stop|restart|status|ports|follow|shell)
+            require_no_args "$action" "$@"
+            resolve_docker
+            case "$action" in
+                open)    open_webtop ;;
+                start)   start_container ;;
+                stop)    stop_container ;;
+                restart) restart_container ;;
+                status)  show_status ;;
+                ports)   show_ports ;;
+                follow)  follow_logs ;;
+                shell)   open_shell ;;
+            esac
+            ;;
+        update)
+            (($# <= 1)) || die "Kullanim: kubuntu-webtop update [--pull-only]"
+            case "${1:-}" in
+                ''|--pull-only) ;;
+                *) die "Kullanim: kubuntu-webtop update [--pull-only]" ;;
+            esac
+            resolve_docker
+            update_container "$@" || exit $?
+            ;;
+        logs)
+            (($# <= 1)) || die "Kullanim: kubuntu-webtop logs [satir]"
+            [[ ${1:-100} =~ ^[1-9][0-9]*$ ]] || \
+                die "Log satiri pozitif bir tam sayi olmalidir."
+            resolve_docker
+            show_logs "${1:-100}"
+            ;;
+        remove|rm)
+            (($# <= 1)) || die "Kullanim: kubuntu-webtop remove [-y|--yes]"
+            case "${1:-}" in
+                ''|-y|--yes) ;;
+                *) die "Kullanim: kubuntu-webtop remove [-y|--yes]" ;;
+            esac
+            resolve_docker
+            remove_container "$@"
+            ;;
+        *)
+            usage >&2
+            die "Bilinmeyen komut: $action"
+            ;;
+    esac
+}
+
+trap 'on_error "$LINENO" "$BASH_COMMAND"' ERR
+trap 'on_signal INT 130' INT
+trap 'on_signal TERM 143' TERM
+trap 'on_signal HUP 129' HUP
+
+main "$@"
