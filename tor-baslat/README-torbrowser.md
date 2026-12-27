@@ -1,6 +1,6 @@
 # Tor Browser Docker Yöneticisi
 
-`tor-browser.sh`, Kasm tarafından sağlanan Tor Browser Docker image'ını yerel
+`tor-browser`, Kasm tarafından sağlanan Tor Browser Docker image'ını yerel
 bir web arayüzü üzerinden çalıştırmak için hazırlanmış etkileşimli bir Bash
 betiğidir. Konteyner yalnızca `127.0.0.1:6901` adresinde yayımlanır; dolayısıyla
 varsayılan yapılandırmada ağdaki diğer cihazlara açılmaz.
@@ -41,12 +41,8 @@ Zorunlu bileşenler:
 - `curl`: Web arayüzünün hazır olup olmadığını kontrol eder.
 - `xdg-open`: `open` komutuyla adresi varsayılan tarayıcıda açar.
 
-Arch Linux üzerinde gerekli paketler şu şekilde kurulabilir:
-
-```bash
-sudo pacman -S docker curl xdg-utils
-sudo systemctl enable --now docker.service
-```
+Docker'ın dağıtıma göre kurulumu [ana README](../README.md#docker-kurulumu)
+içindedir. `curl` ve `xdg-utils` paketleri tüm dağıtımlarda aynı adı taşır.
 
 Docker komutları yalnızca `sudo` ile çalışıyorsa kullanıcı Docker grubuna
 eklenebilir:
@@ -65,7 +61,7 @@ Betiği kullanıcıya özel komut dizinine kurmak için:
 
 ```bash
 mkdir -p ~/.local/bin
-install -m 755 tor-browser.sh ~/.local/bin/tor-browser
+install -m 755 tor-browser ~/.local/bin/tor-browser
 ```
 
 `~/.local/bin`, `PATH` içinde değilse Bash yapılandırmasına eklenebilir:
@@ -83,8 +79,7 @@ tor-browser
 Kurulum yapılmadan bulunduğu dizinden çalıştırmak da mümkündür:
 
 ```bash
-chmod +x tor-browser.sh
-./tor-browser.sh
+./tor-browser
 ```
 
 ## İlk çalıştırma

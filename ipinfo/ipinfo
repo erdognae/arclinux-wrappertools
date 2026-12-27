@@ -1,0 +1,564 @@
+#!/usr/bin/env bash
+#
+# IP / Ağ bağlantı raporu (+ isteğe bağlı internet hız testi)
+#
+# Kullanım:
+#   ipinfo            → yalnızca IP / konum / TLS raporu
+#   ipinfo test       → rapor + internet hız testi
+#   ipinfo -h         → yardım
+
+set -o pipefail
+
+# Ondalık ayırıcı her zaman nokta olsun (tr_TR'de virgül olur, awk bozulur)
+unset LC_ALL
+export LC_NUMERIC=C
+
+API="https://api.ipify.org"
+
+# Hız testi ayarları (ortam değişkeniyle değiştirilebilir)
+SPEED_URL="${SPEED_URL:-https://speed.cloudflare.com}"
+SPEED_STREAMS="${SPEED_STREAMS:-4}"     # paralel bağlantı sayısı
+SPEED_SECONDS="${SPEED_SECONDS:-10}"    # indirme/yükleme başına süre (sn)
+PING_COUNT="${PING_COUNT:-10}"          # gecikme ölçüm sayısı
+DL_CHUNK=$((25 * 1024 * 1024))          # istek başına indirilecek bayt
+UL_CHUNK=$((16 * 1024 * 1024))          # en büyük yükleme parçası (bayt)
+
+# Renk desteği
+if [[ -t 1 && -z "${NO_COLOR:-}" ]]; then
+    B=$'\033[1m'
+    DIM=$'\033[2m'
+    GREEN=$'\033[32m'
+    CYAN=$'\033[36m'
+    YELLOW=$'\033[33m'
+    RED=$'\033[31m'
+    RESET=$'\033[0m'
+else
+    B="" DIM="" GREEN="" CYAN="" YELLOW="" RED="" RESET=""
+fi
+
+usage() {
+    cat <<EOF
+Kullanım: ${0##*/} [test | -t | --test | --speed] [-h | --help]
+
+  (parametresiz)   IP, konum, ağ sağlayıcısı ve TLS raporu
+  test, -t         Rapora ek olarak internet hız testi yapar
+                   (gecikme, jitter, indirme, yükleme)
+  -h, --help       Bu yardımı gösterir
+
+Hız testi Cloudflare (speed.cloudflare.com) sunucularını curl ile kullanır;
+ek program gerekmez. Bağlantı hızına göre birkaç yüz MB veri harcayabilir.
+EOF
+}
+
+# ---------------------------------------------------------------------------
+# Bağımlılık kontrolü ve isteğe bağlı kurulum
+# ---------------------------------------------------------------------------
+
+detect_pm() {
+    local pm
+    for pm in dnf apt-get pacman zypper apk brew; do
+        if command -v "$pm" >/dev/null 2>&1; then
+            echo "$pm"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# Komut adı → paket adı
+pkg_name() {
+    case "$1" in
+        awk) echo "gawk" ;;
+        *)   echo "$1" ;;
+    esac
+}
+
+install_pkgs() {
+    local pm="$1"; shift
+    local sudo=""
+
+    if [[ $EUID -ne 0 && "$pm" != "brew" ]]; then
+        if command -v sudo >/dev/null 2>&1; then
+            sudo="sudo"
+        else
+            echo "  Kurulum için root yetkisi gerekiyor (sudo bulunamadı)."
+            return 1
+        fi
+    fi
+
+    case "$pm" in
+        dnf)     $sudo dnf install -y "$@" ;;
+        apt-get) $sudo apt-get update && $sudo apt-get install -y "$@" ;;
+        pacman)  $sudo pacman -S --needed --noconfirm "$@" ;;
+        zypper)  $sudo zypper install -y "$@" ;;
+        apk)     $sudo apk add "$@" ;;
+        brew)    brew install "$@" ;;
+        *)       return 1 ;;
+    esac
+}
+
+check_deps() {
+    local missing=() pkgs=() cmd pm answer
+
+    for cmd in "$@"; do
+        command -v "$cmd" >/dev/null 2>&1 || missing+=("$cmd")
+    done
+    ((${#missing[@]} == 0)) && return 0
+
+    for cmd in "${missing[@]}"; do
+        pkgs+=("$(pkg_name "$cmd")")
+    done
+
+    printf "  ${YELLOW}Eksik komut(lar): %s${RESET}\n" "${missing[*]}"
+
+    if ! pm=$(detect_pm); then
+        echo "  Paket yöneticisi bulunamadı; şunları elle kurun: ${pkgs[*]}"
+        exit 1
+    fi
+
+    # Etkileşimli değilse soru sorma
+    if [[ ! -t 0 ]]; then
+        echo "  Kurmak için: $pm ile ${pkgs[*]}"
+        exit 1
+    fi
+
+    read -r -p "  ${pkgs[*]} paket(ler)i $pm ile kurulsun mu? [E/h] " answer
+    case "${answer,,}" in
+        ""|e|evet|y|yes) ;;
+        *) echo "  Kurulum iptal edildi."; exit 1 ;;
+    esac
+
+    if ! install_pkgs "$pm" "${pkgs[@]}"; then
+        printf "  ${RED}Kurulum başarısız.${RESET}\n"
+        exit 1
+    fi
+
+    for cmd in "${missing[@]}"; do
+        if ! command -v "$cmd" >/dev/null 2>&1; then
+            printf "  ${RED}Kurulumdan sonra hâlâ eksik: %s${RESET}\n" "$cmd"
+            exit 1
+        fi
+    done
+    printf "  ${GREEN}✓ Bağımlılıklar kuruldu.${RESET}\n"
+}
+
+# ---------------------------------------------------------------------------
+# Yardımcı fonksiyonlar
+# ---------------------------------------------------------------------------
+
+ms() {
+    awk -v s="$1" 'BEGIN {
+        printf "%.1f ms", s * 1000
+    }'
+}
+
+field() {
+    printf "  %-20s %s\n" "$1" "$2"
+}
+
+section() {
+    printf "\n  ${B}%s${RESET}\n" "$1"
+}
+
+# Şimdiki zaman (sn, ondalıklı)
+now() {
+    if [[ -n "${EPOCHREALTIME:-}" ]]; then
+        printf '%s\n' "${EPOCHREALTIME/,/.}"
+    else
+        date +%s.%N
+    fi
+}
+
+# Kalan süre (sn, ondalıklı, en az 0)
+remaining() {
+    awk -v d="$1" -v n="$(now)" 'BEGIN {
+        r = d - n
+        printf "%.2f", (r > 0 ? r : 0)
+    }'
+}
+
+# Kalan süre yeni bir istek için yeterli mi (≥ 0,3 sn)
+enough_time() {
+    awk -v r="$1" 'BEGIN { exit !(r >= 0.3) }'
+}
+
+progress() {
+    [[ -t 1 ]] && printf "\r  ${DIM}%s${RESET}\033[K" "$1"
+}
+
+progress_done() {
+    [[ -t 1 ]] && printf "\r\033[K"
+}
+
+# ---------------------------------------------------------------------------
+# Hız testi
+# ---------------------------------------------------------------------------
+
+# Gecikme: TCP el sıkışma süresi ≈ 1 RTT
+# Çıktı: "ortalama en_düşük jitter" (ms)
+latency_test() {
+    local i out
+    : > "$TMP/ping"
+
+    for ((i = 1; i <= PING_COUNT; i++)); do
+        progress "Gecikme ölçülüyor ($i/$PING_COUNT)..."
+        out=$(curl -sS -o /dev/null \
+            --connect-timeout 5 --max-time 8 \
+            -w '%{time_namelookup} %{time_connect}' \
+            "$SPEED_URL/__down?bytes=0" 2>/dev/null) || continue
+        awk '{ printf "%.3f\n", ($2 - $1) * 1000 }' <<< "$out" >> "$TMP/ping"
+    done
+    progress_done
+
+    awk '
+        NF {
+            n++; sum += $1
+            if (n == 1 || $1 < min) min = $1
+            if (n > 1) { d = $1 - prev; jit += (d < 0 ? -d : d) }
+            prev = $1
+        }
+        END {
+            if (n == 0) exit 1
+            printf "%.1f %.1f %.1f\n", sum / n, min, (n > 1 ? jit / (n - 1) : 0)
+        }' "$TMP/ping"
+}
+
+# Geçen süre (sn): $1 başlangıç zamanı
+elapsed() {
+    awk -v s="$1" -v n="$(now)" 'BEGIN { printf "%.3f", n - s }'
+}
+
+# Bir indirme akışı: süre dolana kadar parça parça indirir
+# $1: çıktı dosyası, $2: bitiş zamanı → çıktı: "bayt saniye"
+download_stream() {
+    local out="$1" deadline="$2" start rem got total=0
+
+    start=$(now)
+    while :; do
+        rem=$(remaining "$deadline")
+        enough_time "$rem" || break
+        got=$(curl -sS -o /dev/null \
+            --connect-timeout 5 --max-time "$rem" \
+            -w '%{http_code} %{size_download}' \
+            "$SPEED_URL/__down?bytes=$DL_CHUNK" 2>/dev/null)
+        # Zaman aşımında da curl o ana kadar indirilen baytı yazar
+        [[ "${got%% *}" =~ ^(200|000)$ ]] || break
+        total=$((total + ${got##* }))
+        [[ "${got%% *}" == "000" ]] && break
+    done
+    echo "$total $(elapsed "$start")" > "$out"
+}
+
+# Bir yükleme akışı. Yalnızca tamamlanan istekler sayılır; yarıda kalan
+# istekte curl, henüz gönderilmemiş tampondaki baytı da saydığı için
+# sonucu şişirir. Parça boyutu 1 MB'tan başlar, hızlı bitiyorsa büyür.
+upload_stream() {
+    local out="$1" deadline="$2" start rem got code sz t
+    local size=$((1024 * 1024)) done_bytes=0 last=0 partial=0
+
+    start=$(now)
+    while :; do
+        rem=$(remaining "$deadline")
+        enough_time "$rem" || break
+        got=$(curl -sS -o /dev/null \
+            --connect-timeout 5 --max-time "$rem" \
+            -X POST -H 'Content-Type: application/octet-stream' -H 'Expect:' \
+            --data-binary @"$TMP/upload.$size" \
+            -w '%{http_code} %{size_upload} %{time_total}' \
+            "$SPEED_URL/__up" 2>/dev/null)
+        read -r code sz t <<< "$got"
+
+        if [[ "$code" == "200" ]]; then
+            done_bytes=$((done_bytes + sz))
+            last=$(elapsed "$start")
+            if ((size < UL_CHUNK)) && awk -v t="$t" 'BEGIN { exit !(t < 1.5) }'; then
+                size=$((size * 2))
+            fi
+        else
+            partial="${sz:-0}"
+            break
+        fi
+    done
+
+    if ((done_bytes > 0)); then
+        echo "$done_bytes $last" > "$out"
+    else
+        # Hiç istek tamamlanamadıysa (çok yavaş hat) yaklaşık değeri kullan
+        echo "$partial $(elapsed "$start")" > "$out"
+    fi
+}
+
+# $1: dl | ul  → çıktı: "Mbps MB"
+throughput_test() {
+    local kind="$1" i deadline pids=() label fn
+
+    if [[ "$kind" == "dl" ]]; then
+        label="İndirme"; fn=download_stream
+    else
+        label="Yükleme"; fn=upload_stream
+    fi
+
+    rm -f "$TMP/$kind".*
+    deadline=$(awk -v s="$(now)" -v t="$SPEED_SECONDS" 'BEGIN { printf "%.6f", s + t }')
+
+    for ((i = 0; i < SPEED_STREAMS; i++)); do
+        "$fn" "$TMP/$kind.$i" "$deadline" &
+        pids+=($!)
+    done
+
+    # İlerleme göstergesi
+    while kill -0 "${pids[@]}" 2>/dev/null; do
+        progress "$label testi: $(printf '%.0f' "$(remaining "$deadline")") sn kaldı..."
+        sleep 0.5
+    done
+    wait "${pids[@]}" 2>/dev/null
+    progress_done
+
+    # Toplam hız = akış hızlarının toplamı
+    cat "$TMP/$kind".* 2>/dev/null | awk '
+        $2 > 0 { rate += $1 / $2; b += $1 }
+        END {
+            if (b <= 0) exit 1
+            printf "%.2f %.1f\n", rate * 8 / 1e6, b / 1e6
+        }'
+}
+
+speed_test() {
+    local lat dl ul ping_avg ping_min jitter dl_mbps dl_mb ul_mbps ul_mb
+    local ok=true
+
+    section "İNTERNET HIZ TESTİ"
+    printf "  ${DIM}Sunucu: %s · %s paralel bağlantı · test başına %s sn${RESET}\n" \
+        "${SPEED_URL#https://}" "$SPEED_STREAMS" "$SPEED_SECONDS"
+
+    if lat=$(latency_test); then
+        read -r ping_avg ping_min jitter <<< "$lat"
+        field "Gecikme (ping):" "${ping_avg} ms ${DIM}(en düşük ${ping_min} ms)${RESET}"
+        field "Jitter:" "${jitter} ms"
+    else
+        field "Gecikme (ping):" "${YELLOW}Ölçülemedi${RESET}"
+        ok=false
+    fi
+
+    if dl=$(throughput_test dl); then
+        read -r dl_mbps dl_mb <<< "$dl"
+        field "İndirme:" "${GREEN}${B}${dl_mbps} Mbps${RESET} ${DIM}(${dl_mb} MB)${RESET}"
+    else
+        field "İndirme:" "${YELLOW}Ölçülemedi${RESET}"
+        ok=false
+    fi
+
+    # Yükleme verisi: 1, 2, 4 ... UL_CHUNK MB'lık sıfır dosyaları
+    local size=$((1024 * 1024)) files_ok=true
+    while ((size <= UL_CHUNK)); do
+        head -c "$size" /dev/zero > "$TMP/upload.$size" 2>/dev/null || files_ok=false
+        size=$((size * 2))
+    done
+
+    if $files_ok && ul=$(throughput_test ul); then
+        read -r ul_mbps ul_mb <<< "$ul"
+        field "Yükleme:" "${GREEN}${B}${ul_mbps} Mbps${RESET} ${DIM}(${ul_mb} MB)${RESET}"
+    else
+        field "Yükleme:" "${YELLOW}Ölçülemedi${RESET}"
+        ok=false
+    fi
+
+    $ok
+}
+
+# ---------------------------------------------------------------------------
+# Ana akış
+# ---------------------------------------------------------------------------
+
+main() {
+    local RUN_SPEED=false
+
+    for arg in "$@"; do
+        case "$arg" in
+            test|-t|--test|--speed) RUN_SPEED=true ;;
+            -h|--help) usage; exit 0 ;;
+            *) echo "Bilinmeyen parametre: $arg"; usage; exit 1 ;;
+        esac
+    done
+
+    # Sayısal ayarlar bash aritmetiğine girdiği için yalnızca rakam kabul et
+    # (aksi hâlde 'a[$(komut)]' gibi bir değer komut çalıştırabilir)
+    local v
+    for v in SPEED_STREAMS SPEED_SECONDS PING_COUNT; do
+        if [[ ! "${!v}" =~ ^[1-9][0-9]{0,2}$ ]]; then
+            echo "  $v 1-999 arası bir tam sayı olmalı (şu an: ${!v})"
+            exit 1
+        fi
+    done
+
+    check_deps curl jq awk
+
+    TMP=$(mktemp -d) || exit 1
+    trap 'kill $(jobs -p) 2>/dev/null; rm -rf "$TMP"' EXIT
+    trap 'exit 130' INT TERM
+
+    echo
+    printf "  ${CYAN}${B}IP / AĞ BAĞLANTI RAPORU${RESET}\n"
+    printf "  ${DIM}────────────────────────────────────────${RESET}\n"
+
+    # 1. Genel IP ve curl bağlantı bilgileri
+    if ! curl -4 -v -sS \
+        --connect-timeout 8 \
+        --max-time 20 \
+        -o "$TMP/body" \
+        -w '%{http_code}\n%{remote_ip}\n%{time_namelookup}\n%{time_connect}\n%{time_appconnect}\n%{time_total}\n' \
+        "$API" > "$TMP/metrics" 2> "$TMP/verbose"; then
+        printf "  ${YELLOW}IP sorgusu başarısız.${RESET}\n"
+        tail -n 3 "$TMP/verbose"
+        exit 1
+    fi
+
+    mapfile -t M < "$TMP/metrics"
+
+    HTTP="${M[0]}"
+    REMOTE="${M[1]}"
+    DNS="${M[2]}"
+    TCP="${M[3]}"
+    TLS_TIME="${M[4]}"
+    TOTAL="${M[5]}"
+
+    PUBLIC_IP=$(cat "$TMP/body")
+
+    # HTTP ve IP doğrulaması
+    if [[ "$HTTP" != "200" ]] || \
+       [[ ! "$PUBLIC_IP" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
+        echo "  Geçerli bir IPv4 yanıtı alınamadı."
+        exit 1
+    fi
+
+    # 2. IP konum bilgileri
+    GEO_OK=false
+
+    if curl -4 -f -sS \
+        --connect-timeout 5 \
+        --max-time 12 \
+        "https://ipwho.is/${PUBLIC_IP}?lang=tr" \
+        -o "$TMP/geo" 2>/dev/null; then
+
+        if jq -e '.success == true' \
+            "$TMP/geo" >/dev/null 2>&1; then
+            GEO_OK=true
+        fi
+    fi
+
+    # JSON alanını güvenli oku; kontrol karakterlerini (terminal kaçış
+    # dizileri dahil) atar, dış servisten gelen veri terminali bozamaz
+    geo() {
+        jq -r "$1 // \"Bilinmiyor\"" "$TMP/geo" | tr -d '\000-\037\177'
+    }
+
+    if $GEO_OK; then
+        COUNTRY=$(geo '.country')
+        COUNTRY_CODE=$(geo '.country_code')
+        CITY=$(geo '.city')
+        REGION=$(geo '.region')
+        CONTINENT=$(geo '.continent')
+        LATITUDE=$(geo '.latitude')
+        LONGITUDE=$(geo '.longitude')
+        ISP=$(geo '.connection.isp')
+        ASN=$(geo '.connection.asn')
+        ORG=$(geo '.connection.org')
+        TIMEZONE=$(geo '.timezone.id')
+    else
+        COUNTRY="Bilinmiyor"
+        COUNTRY_CODE="--"
+        CITY="Bilinmiyor"
+        REGION="Bilinmiyor"
+        CONTINENT="Bilinmiyor"
+        LATITUDE="--"
+        LONGITUDE="--"
+        ISP="Bilinmiyor"
+        ASN="Bilinmiyor"
+        ORG="Bilinmiyor"
+        TIMEZONE="Bilinmiyor"
+    fi
+
+    # 3. TLS bilgileri (-v çıktısından). curl, OpenSSL ile "TLSv1.3",
+    # GnuTLS ile (ör. Debian) "TLS1.3" yazar.
+    TLS_LINE=$(grep -E 'SSL connection using TLSv?[0-9]' \
+        "$TMP/verbose" | tail -n 1)
+
+    if [[ -n "$TLS_LINE" ]]; then
+        TLS_VERSION=$(sed -nE \
+            's/.*SSL connection using TLSv?([0-9.]+).*/TLSv\1/p' \
+            <<< "$TLS_LINE")
+
+        CIPHER=$(sed -nE \
+            's/.*SSL connection using [^ ]+ \/ ([A-Za-z0-9_-]+).*/\1/p' \
+            <<< "$TLS_LINE")
+    else
+        TLS_VERSION="Bilinmiyor"
+        CIPHER="Bilinmiyor"
+    fi
+
+    TLS_VERSION="${TLS_VERSION:-Bilinmiyor}"
+    CIPHER="${CIPHER:-Bilinmiyor}"
+
+    # 4. Rapor
+    section "GENEL BİLGİLER"
+    field "Genel IPv4:" "${GREEN}${B}${PUBLIC_IP}${RESET}"
+    field "API:" "api.ipify.org"
+    field "API sunucu IP:" "$REMOTE"
+    field "HTTP durumu:" "$HTTP"
+
+    section "KONUM BİLGİLERİ"
+    field "Ülke:" "$COUNTRY ($COUNTRY_CODE)"
+    field "Şehir:" "$CITY"
+    field "Bölge:" "$REGION"
+    field "Kıta:" "$CONTINENT"
+    field "Enlem:" "$LATITUDE"
+    field "Boylam:" "$LONGITUDE"
+    field "Saat dilimi:" "$TIMEZONE"
+
+    section "AĞ SAĞLAYICISI"
+    field "ISP:" "$ISP"
+    field "ASN:" "$ASN"
+    field "Organizasyon:" "$ORG"
+
+    section "GÜVENLİ BAĞLANTI"
+    field "Protokol:" "HTTPS"
+    field "TLS sürümü:" "$TLS_VERSION"
+    field "Cipher:" "$CIPHER"
+
+    section "BAĞLANTI SÜRELERİ"
+    field "DNS:" "$(ms "$DNS")"
+    field "TCP:" "$(ms "$TCP")"
+    field "TLS:" "$(ms "$TLS_TIME")"
+    field "Toplam:" "${CYAN}$(ms "$TOTAL")${RESET}"
+
+    # 5. Hız testi (isteğe bağlı)
+    SPEED_OK=true
+    if $RUN_SPEED; then
+        speed_test || SPEED_OK=false
+    fi
+
+    echo
+    printf "  ${DIM}────────────────────────────────────────${RESET}\n"
+
+    if $GEO_OK; then
+        printf "  ${GREEN}✓ IP ve konum sorgusu tamamlandı${RESET}\n"
+    else
+        printf "  ${YELLOW}⚠ Konum bilgileri alınamadı${RESET}\n"
+    fi
+
+    if $RUN_SPEED; then
+        if $SPEED_OK; then
+            printf "  ${GREEN}✓ Hız testi tamamlandı${RESET}\n"
+        else
+            printf "  ${YELLOW}⚠ Hız testinin bir kısmı ölçülemedi${RESET}\n"
+        fi
+    fi
+
+    printf "  ${DIM}Konum verileri yaklaşık IP konumudur.${RESET}\n"
+    echo
+}
+
+# Kaynak olarak yüklenirse (source) çalıştırma
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+    main "$@"
+fi

@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# rftw - Arch Linux friendly Docker wrapper for reconFTW
+# rftw - Docker wrapper for reconFTW on any Linux distribution
 # Project: https://github.com/six2dez/reconftw
 
 set -Eeuo pipefail
 IFS=$'\n\t'
 umask 077
 
-readonly RFTW_VERSION="1.0.0"
+readonly RFTW_VERSION="1.1.0"
 readonly PROG="${0##*/}"
 readonly USER_HOME="${HOME:?HOME environment variable is required}"
 readonly CONFIG_ROOT="${XDG_CONFIG_HOME:-${USER_HOME}/.config}/rftw"
@@ -91,9 +91,14 @@ ANA KOMUTLAR
   version               Wrapper ve Docker imajı bilgisini göster.
   help                  Bu yardımı göster.
 
-HIZLI BAŞLANGIÇ (ARCH LINUX)
-  1. Docker henüz kurulu değilse:
-       sudo pacman -S --needed docker docker-buildx curl
+HIZLI BAŞLANGIÇ
+  1. Docker henüz kurulu değilse dağıtıma uyan komut çalıştırılır:
+       Debian/Ubuntu:  sudo apt install docker.io curl
+       Fedora:         sudo dnf install moby-engine docker-cli curl
+       Arch:           sudo pacman -S --needed docker curl
+       openSUSE:       sudo zypper install docker curl
+       Diğerleri:      https://docs.docker.com/engine/install/
+     Ardından servis açılır:
        sudo systemctl enable --now docker.service
 
      Docker grubunu kullanmak istenirse (grup, kök yetkisine yakın güç verir):
@@ -102,8 +107,7 @@ HIZLI BAŞLANGIÇ (ARCH LINUX)
      rootless modu tercih edilebilir.
 
   2. Wrapper kurulup hazırlanır:
-       chmod +x ./rftw.sh
-       ./rftw.sh self-install
+       ./rftw self-install
        rftw setup
        rftw doctor
 
@@ -285,10 +289,16 @@ Tüm açıklamalar ve örnekler: rftw help
 EOF
 }
 
-arch_docker_help() {
+docker_install_help() {
   cat >&2 <<'EOF'
-Arch Linux kurulumu:
-  sudo pacman -S --needed docker docker-buildx curl
+Docker kurulumu:
+  Debian/Ubuntu:  sudo apt install docker.io curl
+  Fedora:         sudo dnf install moby-engine docker-cli curl
+  Arch:           sudo pacman -S --needed docker curl
+  openSUSE:       sudo zypper install docker curl
+  Diğerleri:      https://docs.docker.com/engine/install/
+
+Servisi başlatma:
   sudo systemctl enable --now docker.service
 
 Docker grubuyla kullanım (yeniden oturum açılması gerekir):
@@ -323,12 +333,12 @@ require_command() {
 require_docker() {
   if ! command -v docker >/dev/null 2>&1; then
     warn "Docker komutu bulunamadı."
-    arch_docker_help
+    docker_install_help
     exit 1
   fi
   if ! docker info >/dev/null 2>&1; then
     warn "Docker daemon'a erişilemiyor. Servis kapalı veya soket izni yok."
-    arch_docker_help
+    docker_install_help
     exit 1
   fi
 }
@@ -341,22 +351,27 @@ require_image() {
   image_exists || die "Docker imajı bulunamadı: $DEFAULT_IMAGE. Önce 'rftw setup' çalıştırın."
 }
 
+# BusyBox realpath '--' tanımaz; '-' ile başlayan adları './' ile korur.
+resolve_path() {
+  if [[ "$1" == -* ]]; then realpath "./$1"; else realpath "$1"; fi
+}
+
 absolute_existing_file() {
   local path=$1
   [[ -f "$path" ]] || die "Dosya bulunamadı: $path"
-  realpath -- "$path"
+  resolve_path "$path"
 }
 
 absolute_existing_path() {
   local path=$1
   [[ -e "$path" ]] || die "Yol bulunamadı: $path"
-  realpath -- "$path"
+  resolve_path "$path"
 }
 
 absolute_output_dir() {
   local path=$1
   mkdir -p -- "$path"
-  realpath -- "$path"
+  resolve_path "$path"
 }
 
 validate_bind_path() {
@@ -596,11 +611,21 @@ integration_description() {
 }
 
 open_editor() {
-  local path=$1 editor
-  editor=${VISUAL:-${EDITOR:-nano}}
-  command -v "$editor" >/dev/null 2>&1 || \
-    die "Editör bulunamadı: $editor. EDITOR veya VISUAL değişkenini ayarlayın."
-  "$editor" "$path"
+  local path=$1 candidate
+  local -a editor=()
+  # 'code -w' gibi seçenekli değerler boşluktan ayrılır; kabuk kodu çalışmaz.
+  IFS=' ' read -r -a editor <<<"${VISUAL:-${EDITOR:-}}"
+  if ((${#editor[@]} == 0)); then
+    for candidate in nano vim vi; do
+      if command -v "$candidate" >/dev/null 2>&1; then
+        editor=("$candidate")
+        break
+      fi
+    done
+  fi
+  ((${#editor[@]} > 0)) && command -v "${editor[0]}" >/dev/null 2>&1 || \
+    die "Editör bulunamadı. EDITOR veya VISUAL değişkenini ayarlayın."
+  "${editor[@]}" "$path"
 }
 
 cmd_integrations() {
@@ -995,6 +1020,80 @@ custom_function_known() {
   esac
 }
 
+# Doğrudan reconFTW'ye geçirilen argümanları reconftw.sh'nin getopt kurallarıyla
+# okur: '-ra' gibi birleşik kısa bayraklar, '-cxss' gibi bitişik değerler ve
+# '--al' gibi kısaltılmış uzun bayraklar da tanınır.
+# RECON_ACTIVE, RECON_INTRUSIVE ve RECON_PREVIEW değişkenlerini ayarlar.
+RECON_ACTIVE=false
+RECON_INTRUSIVE=false
+RECON_PREVIEW=false
+
+classify_recon_args() {
+  local arg name option rest letter value
+  local -a matches
+  local -a long_options=(domain: list: recon subdomains passive all web osint zen deep help vps
+    vps-count: ai check-tools health-check quick-rescan incremental adaptive-rate dry-run parallel
+    no-parallel monitor monitor-interval: monitor-cycles: refresh-cache gen-resolvers force export:
+    report-only no-report parallel-log: quiet verbose no-color log-format: show-cache banner
+    no-banner legal)
+  RECON_ACTIVE=false RECON_INTRUSIVE=false RECON_PREVIEW=false
+
+  while (($#)); do
+    arg=$1
+    shift
+    case "$arg" in
+      --) break ;;
+      --*)
+        name=${arg#--}
+        name=${name%%=*}
+        matches=()
+        for option in "${long_options[@]}"; do
+          if [[ "${option%:}" == "$name" ]]; then
+            matches=("$option")
+            break
+          fi
+          [[ "$option" == "$name"* ]] && matches+=("$option")
+        done
+        ((${#matches[@]} == 1)) || continue
+        option=${matches[0]}
+        case "$option" in
+          all) RECON_ACTIVE=true RECON_INTRUSIVE=true ;;
+          recon | subdomains | web | zen) RECON_ACTIVE=true ;;
+          help | health-check | check-tools | dry-run) RECON_PREVIEW=true ;;
+          *:) [[ "$arg" == *=* ]] || (($# == 0)) || shift ;;
+        esac
+        ;;
+      -?*)
+        rest=${arg#-}
+        while [[ -n "$rest" ]]; do
+          letter=${rest:0:1}
+          rest=${rest:1}
+          case "$letter" in
+            a) RECON_ACTIVE=true RECON_INTRUSIVE=true ;;
+            r | s | w | z) RECON_ACTIVE=true ;;
+            h) RECON_PREVIEW=true ;;
+            [dmlxiofqc])
+              value=$rest
+              rest=""
+              if [[ -z "$value" ]] && (($#)); then
+                value=$1
+                shift
+              fi
+              if [[ "$letter" == c ]]; then
+                RECON_ACTIVE=true
+                # Listede olmayan bir işlevin ne yaptığı bilinmez; müdahaleci say.
+                if custom_function_is_intrusive "$value" || ! custom_function_known "$value"; then
+                  RECON_INTRUSIVE=true
+                fi
+              fi
+              ;;
+          esac
+        done
+        ;;
+    esac
+  done
+}
+
 declare -a RUN_ARGS=()
 
 add_volume() {
@@ -1024,6 +1123,12 @@ build_run_args() {
   local output_root=$1 container_name=$2 detach=$3 keep=$4 cpus=$5 memory=$6 network=$7
   RUN_ARGS=(run --init --label "${MANAGED_LABEL}=true" \
     --label "io.rftw.version=${RFTW_VERSION}" --security-opt no-new-privileges)
+
+  # SELinux etkinse (ör. Fedora) konteynır, bağlanan ev dizini dosyalarını
+  # okuyamaz. Dosyaları yeniden etiketlemek yerine ayrımı bu konteynır için kapat.
+  if [[ "$(docker info --format '{{json .SecurityOptions}}' 2>/dev/null)" == *name=selinux* ]]; then
+    RUN_ARGS+=(--security-opt label=disable)
+  fi
 
   if [[ "$detach" == true ]]; then
     RUN_ARGS+=(--detach)
@@ -1298,6 +1403,11 @@ cmd_scan() {
     die "--monitor, -l ile yalnız --mode web durumunda desteklenir."
   fi
 
+  # '--' sonrasındaki bayraklar seçilen modu değiştirebilir (ör. -- -a).
+  classify_recon_args "${extra_args[@]}"
+  [[ "$RECON_ACTIVE" != true ]] || active=true
+  [[ "$RECON_INTRUSIVE" != true ]] || intrusive=true
+
   if [[ "$dry_run" != true && "$active" == true && "$ack_scope" != true ]]; then
     die "Aktif mod için --ack-scope zorunludur. Bu bayrak yalnız açık izin ve doğru kapsam varsa kullanılmalıdır."
   fi
@@ -1344,16 +1454,6 @@ cmd_scan() {
   printf '  Profil:    %s\n' "$profile"
   printf '  Konteynır: %s\n' "$container_name"
   run_container "$detach" "$output_root" "$container_name" "${recon_args[@]}"
-}
-
-raw_arg_present() {
-  local needle=$1
-  shift
-  local arg
-  for arg in "$@"; do
-    [[ "$arg" == "$needle" ]] && return 0
-  done
-  return 1
 }
 
 cmd_raw() {
@@ -1407,16 +1507,13 @@ EOF
   [[ "$separator" == true && ${#raw_args[@]} -gt 0 ]] || \
     die "Kullanım: rftw raw [wrapper seçenekleri] -- <reconFTW argümanları>"
 
-  if ! raw_arg_present --help "${raw_args[@]}" && ! raw_arg_present -h "${raw_args[@]}" && \
-    ! raw_arg_present --health-check "${raw_args[@]}" && ! raw_arg_present --check-tools "${raw_args[@]}" && \
-    ! raw_arg_present --dry-run "${raw_args[@]}"; then
-    [[ "$ack_scope" == true ]] || die "raw tarama için --ack-scope zorunludur."
+  classify_recon_args "${raw_args[@]}"
+  if [[ "$RECON_PREVIEW" != true && "$ack_scope" != true ]]; then
+    die "raw tarama için --ack-scope zorunludur."
   fi
-  if raw_arg_present -a "${raw_args[@]}" || raw_arg_present --all "${raw_args[@]}"; then
-    intrusive=true
-  fi
+  intrusive=$RECON_INTRUSIVE
   if [[ "$intrusive" == true && "$ack_intrusive" != true ]]; then
-    die "raw tam tarama için --ack-intrusive ayrıca zorunludur."
+    die "raw ile müdahaleci mod/işlev için --ack-intrusive ayrıca zorunludur."
   fi
 
   output_root=$(absolute_output_dir "$output_root")
@@ -1542,8 +1639,12 @@ cmd_results() {
     fi
   else
     heading "Sonuç dizinleri"
-    find "$DEFAULT_OUTPUT_ROOT" -mindepth 1 -maxdepth 1 -type d -printf '%TY-%Tm-%Td %TH:%TM  %f\n' \
-      | sort -r || true
+    local dir
+    for dir in "$DEFAULT_OUTPUT_ROOT"/*/; do
+      [[ -d "$dir" ]] || continue
+      dir=${dir%/}
+      printf '%s  %s\n' "$(date -r "$dir" '+%Y-%m-%d %H:%M')" "${dir##*/}"
+    done | sort -r
     printf '\nKök: %s\n' "$DEFAULT_OUTPUT_ROOT"
   fi
 }
@@ -1551,7 +1652,7 @@ cmd_results() {
 cmd_self_install() {
   (($# == 0)) || die "Kullanım: rftw self-install"
   local source target
-  source=$(realpath -- "$0")
+  source=$(resolve_path "$0")
   target="${USER_HOME}/.local/bin/rftw"
   if [[ "$source" == "$target" ]]; then
     ok "rftw zaten kurulu: $target"
@@ -1561,7 +1662,7 @@ cmd_self_install() {
   ok "Kuruldu: $target"
   case ":${PATH}:" in
     *":${USER_HOME}/.local/bin:"*) ;;
-    *) warn "~/.local/bin PATH içinde değil. Shell profilinize ekleyin." ;;
+    *) warn "${target%/*} dizini PATH içinde değil. Shell profilinize ekleyin." ;;
   esac
 }
 
