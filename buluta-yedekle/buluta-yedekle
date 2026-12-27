@@ -15,9 +15,11 @@ set -Eeuo pipefail
 # -----------------------------------------------------------------------------
 
 PROGRAM_NAME="${0##*/}"
-VERSION="1.1.0"
+VERSION="1.2.0"
 
-SOURCE_DIR="/home/kullanici/Belgeler/ManuelBackups"
+# Obsidian ZIP'lerinin bulunduğu klasör. Betiği düzenlemeden değiştirmek için
+# BULUTA_KAYNAK ortam değişkeni kullanılır.
+SOURCE_DIR="${BULUTA_KAYNAK:-$HOME/Belgeler/ManuelBackups}"
 RCLONE_REMOTE="gdrive"
 CLOUD_ROOT="Backups"
 OBSIDIAN_REMOTE="${RCLONE_REMOTE}:${CLOUD_ROOT}/Obsidian"
@@ -37,7 +39,6 @@ RED='\033[0;31m'
 GREEN='\033[0;32m'
 YELLOW='\033[0;33m'
 BLUE='\033[0;34m'
-MAGENTA='\033[0;35m'
 CYAN='\033[0;36m'
 
 info()    { printf '%b[Bilgi]%b %s\n' "$CYAN" "$RESET" "$*"; }
@@ -66,8 +67,8 @@ SEÇENEKLER
 ÇALIŞMA BİÇİMLERİ
   Parametresiz
     ${SOURCE_DIR} içindeki dosya adına göre en yeni Obsidian_*.zip dosyasını
-    ${OBSIDIAN_REMOTE} konumuna yükler. Başarılı yüklemeden sonra eski Obsidian
-    ZIP'lerini buluttan siler ve yalnızca yeni yedeği tutar.
+    ${OBSIDIAN_REMOTE} konumuna yükler. ZIP sağlamsa ve buluttaki kopya
+    yerel dosyayla aynıysa daha eski Obsidian ZIP'lerini buluttan siler.
 
   Dosya veya klasör belirtilirse
     Öğeleri ZIP yapmadan ${EXTERNAL_REMOTE} altına yükler. Klasör içerikleri,
@@ -88,10 +89,15 @@ SEÇENEKLER
   ${PROGRAM_NAME} --zip ~/Belgeler/Proje
 
   # Boşluk içeren yolları tırnak içinde kullan
-  ${PROGRAM_NAME} --zip "/home/kullanici/Belgeler/Proje Dosyaları"
+  ${PROGRAM_NAME} --zip "\$HOME/Belgeler/Proje Dosyaları"
 
   # Adı '-' ile başlayan bir yolu seçenek olarak yorumlamayı engelle
   ${PROGRAM_NAME} -- ./-arsiv
+
+ORTAM DEĞİŞKENLERİ
+  BULUTA_KAYNAK   Obsidian ZIP'lerinin bulunduğu klasör
+                  (varsayılan: \$HOME/Belgeler/ManuelBackups)
+  TMPDIR          --zip arşivlerinin geçici olarak hazırlandığı klasör
 
 NOTLAR
   * --zip ile birden fazla öğe verilirse tek birleşik arşiv değil, her öğe için
@@ -117,7 +123,7 @@ trap cleanup_on_error EXIT
 require_commands() {
     local zip_mode="${1:-0}"
     local command_name
-    local required_commands=(rclone sha256sum find sort head awk grep flock)
+    local required_commands=(rclone sha256sum awk grep flock)
     if (( zip_mode == 1 )); then
         required_commands+=(zip mktemp)
     fi
@@ -151,16 +157,34 @@ check_rclone_remote() {
 latest_obsidian_zip() {
     # Dosya adı YYYY-MM-DD_HH-MM-SS biçimindeyse alfabetik sıralama kronolojik
     # sıralamayla aynıdır. Böylece ZIP'in dosya sistemi zamanına bağlı kalınmaz.
-    find "$SOURCE_DIR" -maxdepth 1 -type f -name 'Obsidian_*.zip' -printf '%f\n' \
-        | sort -r \
-        | head -n 1
+    local path newest=''
+    for path in "$SOURCE_DIR"/Obsidian_*.zip; do
+        [[ -f "$path" && ! -L "$path" ]] || continue
+        path="${path##*/}"
+        [[ -z "$newest" || "$path" > "$newest" ]] && newest="$path"
+    done
+    printf '%s' "$newest"
 }
 
-remote_file_exists() {
-    local remote_dir="$1"
-    local file_name="$2"
-    rclone lsf --files-only --max-depth 1 "$remote_dir" 2>/dev/null \
-        | grep -Fxq -- "$file_name"
+# ZIP'i baştan sona okuyup CRC değerlerini denetler.
+# 0: sağlam, 1: bozuk, 2: denetleyecek araç yok
+zip_is_intact() {
+    local zip_path="$1"
+    if command -v unzip >/dev/null 2>&1; then
+        unzip -tqq "$zip_path" >/dev/null 2>&1 || return 1
+    elif command -v python3 >/dev/null 2>&1; then
+        python3 -I -c '
+import sys, zipfile
+with zipfile.ZipFile(sys.argv[1]) as z:
+    sys.exit(1 if z.testzip() else 0)' "$zip_path" >/dev/null 2>&1 || return 1
+    else
+        return 2
+    fi
+}
+
+# Buluttaki kopyanın yerel dosyayla aynı olduğunu (boyut ve hash) doğrular.
+remote_copy_matches() {
+    rclone check --one-way "$1" "$OBSIDIAN_REMOTE" >/dev/null 2>&1
 }
 
 delete_old_obsidian_zips() {
@@ -169,7 +193,8 @@ delete_old_obsidian_zips() {
 
     while IFS= read -r remote_file; do
         [[ -z "$remote_file" ]] && continue
-        [[ "$remote_file" == "$keep_name" ]] && continue
+        # Başka bir bilgisayardan yüklenmiş daha yeni yedeklere dokunma.
+        [[ "$remote_file" < "$keep_name" ]] || continue
 
         info "Eski Obsidian yedeği siliniyor: ${remote_file}"
         rclone deletefile "${OBSIDIAN_REMOTE}/${remote_file}"
@@ -179,8 +204,23 @@ delete_old_obsidian_zips() {
     )
 }
 
+# Eski yedekler yalnızca yenisinin buluttaki kopyası doğrulandıysa silinir.
+finish_obsidian_backup() {
+    local zip_path="$1" zip_checked="$2"
+
+    if (( zip_checked == 0 )); then
+        warning "ZIP sağlamlığı denetlenemedi (unzip veya python3 yok); eski yedekler silinmedi."
+        return 0
+    fi
+    if ! remote_copy_matches "$zip_path"; then
+        error "Buluttaki kopya yerel dosyayla eşleşmiyor; eski yedekler silinmedi."
+        return 1
+    fi
+    delete_old_obsidian_zips "${zip_path##*/}"
+}
+
 backup_obsidian() {
-    local zip_name zip_path current_hash old_hash
+    local zip_name zip_path current_hash old_hash zip_checked=1 zip_status=0
 
     title "Obsidian bulut yedeklemesi"
 
@@ -202,9 +242,19 @@ backup_obsidian() {
 
     info "Seçilen dosya: ${zip_name}"
 
-    if [[ "$current_hash" == "$old_hash" ]] && remote_file_exists "$OBSIDIAN_REMOTE" "$zip_name"; then
+    zip_is_intact "$zip_path" || zip_status=$?
+    case "$zip_status" in
+        0) ;;
+        2) zip_checked=0 ;;
+        *)
+            error "ZIP dosyası bozuk; yüklenmedi ve buluttaki yedeklere dokunulmadı: ${zip_name}"
+            exit 1
+            ;;
+    esac
+
+    if [[ "$current_hash" == "$old_hash" ]] && remote_copy_matches "$zip_path"; then
         success "Bu Obsidian yedeği daha önce buluta yüklenmiş; tekrar yüklenmedi."
-        delete_old_obsidian_zips "$zip_name"
+        finish_obsidian_backup "$zip_path" "$zip_checked"
         return 0
     fi
 
@@ -222,8 +272,25 @@ backup_obsidian() {
     # aktarım, dosyanın buluta yüklenmiş gibi kaydedilmesine neden olmaz.
     mkdir -p "$STATE_DIR"
     printf '%s\n' "$current_hash" > "$OBSIDIAN_STATE"
-    delete_old_obsidian_zips "$zip_name"
+    finish_obsidian_backup "$zip_path" "$zip_checked"
     success "Obsidian yedeklemesi tamamlandı: ${zip_name}"
+}
+
+# '-' ile başlayan yollar seçenek, 'ad:' ile başlayanlar rclone bağlantısı
+# sanılmasın diye göreli yolların başına './' ekler.
+safe_path() {
+    if [[ "$1" == /* ]]; then printf '%s' "$1"; else printf './%s' "$1"; fi
+}
+
+# Buluttaki adı belirler; '.', '..' gibi yolların gerçek klasör adını bulur.
+item_base_name() {
+    local name
+    name="$(basename -- "$1")"
+    if [[ "$name" == . || "$name" == .. ]]; then
+        name="$(basename -- "$(realpath "$1")")"
+    fi
+    [[ "$name" != / ]] || return 1
+    printf '%s' "$name"
 }
 
 backup_external_item() {
@@ -235,7 +302,11 @@ backup_external_item() {
         return 1
     fi
 
-    item_name="$(basename -- "${item%/}")"
+    item="$(safe_path "$item")"
+    if ! item_name="$(item_base_name "$item")"; then
+        error "Kök dizin yedeklenemez."
+        return 1
+    fi
     destination="${EXTERNAL_REMOTE}/${item_name}"
 
     if [[ -d "$item" ]]; then
@@ -270,8 +341,15 @@ backup_external_zipped_item() (
         return 1
     fi
 
-    item_name="$(basename -- "${item%/}")"
-    parent_dir="$(dirname -- "${item%/}")"
+    item="$(safe_path "$item")"
+    if ! item_name="$(item_base_name "$item")"; then
+        error "Kök dizin yedeklenemez."
+        return 1
+    fi
+    parent_dir="$(dirname -- "$item")"
+    if [[ "$(basename -- "$item")" != "$item_name" ]]; then
+        parent_dir="$(dirname -- "$(realpath "$item")")"
+    fi
     temp_dir="$(mktemp -d)"
     trap 'rm -rf -- "$temp_dir"' EXIT
     temp_zip="${temp_dir}/${item_name}.zip"
@@ -280,7 +358,7 @@ backup_external_zipped_item() (
     info "ZIP hazırlanıyor: ${item}"
     (
         cd "$parent_dir"
-        zip -rq "$temp_zip" "$item_name"
+        zip -rq "$temp_zip" "./$item_name"
     )
 
     info "Hazırlanan ZIP buluta yükleniyor..."

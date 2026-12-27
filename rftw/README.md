@@ -1,7 +1,7 @@
 # rftw
 
-[reconFTW](https://github.com/six2dez/reconftw) projesi için Arch Linux dostu bir
-Docker wrapper'ı. Güvenli bir arayüzle keşif (recon) taramalarını çalıştırır,
+[reconFTW](https://github.com/six2dez/reconftw) projesi için bir Docker
+wrapper'ı. Güvenli bir arayüzle keşif (recon) taramalarını çalıştırır,
 API sırlarını ve entegrasyon dosyalarını yönetir.
 
 ## Özellikler
@@ -14,13 +14,11 @@ API sırlarını ve entegrasyon dosyalarını yönetir.
 - Aktif/müdahaleci taramalar için `--ack-scope` / `--ack-intrusive` onay zorunluluğu
 - Konteynır yönetimi (jobs, logs, stop, remove)
 
-## Hızlı Başlangıç (Arch Linux)
+## Hızlı Başlangıç
+
+Önce Docker ve `curl` kurulu olmalıdır: [Docker kurulumu](../README.md#docker-kurulumu).
 
 ```bash
-# Docker kurulumu
-sudo pacman -S --needed docker docker-buildx curl
-sudo systemctl enable --now docker.service
-
 # Wrapper kurulumu ve hazırlık
 ./rftw self-install
 rftw setup
@@ -107,6 +105,11 @@ rftw integrations edit gitlab
 
 ## Güvenlik Notları
 
+- `--` sonrasında verilen reconFTW bayrakları da denetlenir: `-- -a` veya
+  `-- -c sqli` için `--ack-intrusive` gerekir. rftw'nin tanımadığı bir `-c`
+  işlevi müdahaleci sayılır.
+- SELinux etkinse (ör. Fedora) konteynır `label=disable` ile çalışır. Aksi hâlde
+  yapılandırma ve sonuç dizinlerine erişemez.
 - Yalnızca sahibine ait veya açıkça yazılı izin alınmış hedefler taranmalıdır.
 - `--mode all` saldırı payloadları gönderir; WAF/IDS uyarısı oluşturabilir.
 - Docker grubu host üzerinde kök yetkisine yakın güç sağlar; rootless Docker önerilir.
